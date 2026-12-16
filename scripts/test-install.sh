@@ -61,6 +61,21 @@ id mcp-shell >/dev/null 2>&1 && fail "la simulation a créé l'utilisateur"
 grep -q 'rien ne sera modifié' /tmp/dry.log || fail "message de simulation absent"
 pass "rien n'est modifié"
 
+title "Options refusées si elles casseraient la configuration"
+refused() { # refused OPTION VALEUR
+    if ./install.sh $INIT_OPT "$1" "$2" > /tmp/bad-opt.log 2>&1; then
+        cat /tmp/bad-opt.log; fail "valeur acceptée : $1 $2"
+    fi
+    grep -q 'valeur invalide' /tmp/bad-opt.log || { cat /tmp/bad-opt.log; fail "message pour : $1 $2"; }
+}
+refused --client 'a"b'
+refused --server-name 'a&b'
+refused --host 'a/b'
+refused --allow-ip '10.0.0.1/32"'
+id mcp-shell >/dev/null 2>&1 && fail "utilisateur créé malgré le refus"
+[ ! -e /etc/mcp-shell/config.toml ] || fail "configuration écrite malgré le refus"
+pass "valeurs invalides refusées avant d'écrire la configuration"
+
 title "Première installation"
 ./install.sh $INIT_OPT --client ci --server-name ci-test --host mcp-ci.exemple.org \
     --allow-ip 127.0.0.1/32 --allow-ip 203.0.113.0/24 > /tmp/install.log 2>&1 \
@@ -137,8 +152,29 @@ pass "commande hors liste blanche refusée"
 su -s /bin/sh mcp-shell -c 'sudo -n /usr/sbin/pct config 100 --current' >/dev/null 2>&1 \
     && fail "sudoers accepte des arguments supplémentaires"
 pass "sudoers refuse les arguments supplémentaires"
-grep -q '"outcome":"executed"' /var/log/mcp-shell/audit.jsonl || fail "journal d'audit"
-pass "journal d'audit"
+# Contournements de la liste blanche, de bout en bout (le shell réel est celui de la config).
+# shellcheck disable=SC2016 # les $ doivent arriver tels quels au serveur
+for cmd in 'df -h $HOME' 'df -h ${HOME}' 'grep -re.' 'systemctl status -Hroot@203.0.113.9 --no-pager'; do
+    call "$cmd" | grep -q '"denied":true' || { call "$cmd"; fail "aurait dû être refusée : $cmd"; }
+done
+pass "expansions \$ et options injectées refusées"
+
+A=/var/log/mcp-shell/audit.jsonl
+grep -q '"outcome":"executed"' $A || fail "journal d'audit"
+# Chaque commande exécutée est d'abord tracée « started », avec le même id.
+id=$(sed -n 's/.*"id":"\([0-9a-f]*\)".*"outcome":"executed".*/\1/p' $A | head -n 1)
+[ -n "$id" ] || fail "audit : id absent"
+[ "$(grep "\"id\":\"$id\"" $A | sed -n 's/.*"outcome":"\([a-z]*\)".*/\1/p' | tr '\n' ' ')" = "started executed " ] \
+    || { cat $A; fail "audit : ligne started avant executed"; }
+[ "$(perm $A)" = "640 mcp-shell:mcp-shell" ] || fail "audit : $(perm $A)"
+pass "journal d'audit (started puis executed, mode 640)"
+
+# Sans journal d'audit, aucune commande n'est exécutée.
+chmod 0550 /var/log/mcp-shell && mv $A $A.bak
+call 'hostname' | grep -q 'commande non exécutée' || { call 'hostname'; fail "exécution sans audit"; }
+mv $A.bak $A && chmod 0750 /var/log/mcp-shell
+call 'hostname' | grep -q '"exit_code":0' || fail "reprise après retour de l'audit"
+pass "pas d'audit, pas d'exécution"
 kill $SERVER_PID 2>/dev/null || true
 wait $SERVER_PID 2>/dev/null || true
 

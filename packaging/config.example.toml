@@ -38,34 +38,45 @@ allow_redirections = false
 # Les outils Proxmox (pct, qm, pvesm, zpool, zfs, smartctl) exigent root :
 # ils passent par sudo -n avec des chemins absolus, déclarés un par un dans
 # /etc/sudoers.d/mcp-shell. Les autres tournent sous l'utilisateur mcp-shell.
+#
+# Écrire un motif sûr :
+# - classes de caractères explicites ([0-9], [A-Za-z0-9_.-]) plutôt que \S, \w, \d ou . :
+#   \S et . acceptent guillemets, antislash et jokers du shell ; \w et \d acceptent
+#   toutes les écritures Unicode ;
+# - un argument libre ne doit pas pouvoir commencer par `-` (ce serait une option :
+#   `grep -re.` lit tous les fichiers du répertoire courant, `systemctl -H hôte` ouvre
+#   une connexion SSH) : imposer le premier caractère ;
+# - pas de chemin relatif : le client choisit le répertoire de travail (workdir).
 allow = [
   'hostname',
   'uptime',
-  'df -h( \S+)?',
+  'df -h( /[A-Za-z0-9_./-]*)?',
   'free -h',
   'pveversion( -v)?',
   'apt list --upgradable',
   'systemctl --failed --no-pager',
-  'systemctl status [\w.@-]+ --no-pager',
-  'journalctl -u [\w.@-]+ -n \d+ --no-pager',
+  'systemctl status [A-Za-z0-9_@][A-Za-z0-9_.@-]* --no-pager',
+  'journalctl -u [A-Za-z0-9_@][A-Za-z0-9_.@-]* -n [0-9]+ --no-pager',
   'sudo -n /usr/sbin/pct list',
-  'sudo -n /usr/sbin/pct config \d+',
+  'sudo -n /usr/sbin/pct config [0-9]+',
   'sudo -n /usr/sbin/qm list',
-  'sudo -n /usr/sbin/qm config \d+',
+  'sudo -n /usr/sbin/qm config [0-9]+',
   'sudo -n /usr/sbin/pvesm status',
   'sudo -n /usr/sbin/zpool status( -x)?',
   'sudo -n /usr/sbin/zpool list',
   'sudo -n /usr/sbin/zfs list( -t snapshot)?',
-  'sudo -n /usr/sbin/smartctl -H /dev/(sd[a-z]|nvme\dn\d)',
-  # filtres utilisables après un |
-  'grep( -[iEv]+)? [\w.\-]+',
-  'tail -n \d+',
-  'head -n \d+',
+  'sudo -n /usr/sbin/smartctl -H /dev/(sd[a-z]|nvme[0-9]n[0-9])',
+  # filtres utilisables après un | (ils ne lisent que l'entrée standard)
+  'grep( -[iEv]+)? [A-Za-z0-9_.][A-Za-z0-9_.-]*',
+  'tail -n [0-9]+',
+  'head -n [0-9]+',
   'wc -l',
   'sort( -[rnu]+)?',
 ]
 
 # Recherche partielle sur la commande entière, prioritaire sur allow.
+# Simple garde-fou contre les erreurs : une liste noire se contourne (`r\m`, `/bin/r?`…).
+# La barrière, c'est `allow` ; avec allow_all = true, il n'y en a plus.
 deny = [
   '\brm\b', '\bdd\b', '\bmkfs', '\bshutdown\b', '\breboot\b', '\bpoweroff\b',
   '\bchmod\b', '\bchown\b', '\bcurl\b', '\bwget\b', '\bnc\b', '\bbash\b', '\bsh\b',

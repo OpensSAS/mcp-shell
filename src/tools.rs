@@ -90,8 +90,9 @@ impl ShellServer {
             open_world_hint = false
         ),
         description = "Exécute une commande shell sur ce serveur et renvoie stdout, stderr et le code de retour. \
-                       Seules les commandes de la liste blanche sont acceptées : appelez get_policy pour la connaître. \
-                       Chaque segment séparé par | ; && || doit être autorisé ; $(...), backticks, mise en arrière-plan (&) et redirections sont refusés."
+                       Seules les commandes permises par la politique sont acceptées : appelez get_policy pour la connaître. \
+                       Sous liste blanche, chaque segment séparé par | ; && || doit être autorisé ; les expansions ($VAR, $(...), backticks), \
+                       la mise en arrière-plan (&) et les redirections sont refusées."
     )]
     async fn run_command(
         &self,
@@ -106,6 +107,21 @@ impl ShellServer {
             .map(PathBuf::from)
             .unwrap_or_else(|| s.exec.workdir.clone());
         let wd = workdir.display().to_string();
+        let id = audit::new_id();
+        let event = |outcome: &'static str| AuditEvent {
+            ts: audit::now(),
+            id: &id,
+            client: &client,
+            ip: &ip,
+            tool: "run_command",
+            command: Some(&p.command),
+            workdir: Some(&wd),
+            outcome,
+            reason: None,
+            exit_code: None,
+            timed_out: None,
+            duration_ms: None,
+        };
 
         let refusal = if !workdir.is_absolute() {
             Some("workdir doit être un chemin absolu".to_string())
@@ -113,26 +129,27 @@ impl ShellServer {
             s.policy.check(&p.command).err()
         };
         if let Some(reason) = refusal {
-            s.audit
+            let _ = s
+                .audit
                 .write(AuditEvent {
-                    ts: audit::now(),
-                    client: &client,
-                    ip: &ip,
-                    tool: "run_command",
-                    command: Some(&p.command),
-                    workdir: Some(&wd),
-                    outcome: "denied",
                     reason: Some(&reason),
-                    exit_code: None,
-                    timed_out: None,
-                    duration_ms: None,
+                    ..event("denied")
                 })
                 .await;
-            tracing::warn!(client = %client, command = %p.command, %reason, "commande refusée");
+            tracing::warn!(client = %client, command = ?p.command, %reason, "commande refusée");
             return Ok(CallToolResult::structured_error(
                 json!({ "denied": true, "reason": reason }),
             ));
         }
+
+        // Trace écrite AVANT l'exécution : une commande qui arrête le service ou la
+        // machine ne laisserait sinon aucune ligne. Pas de trace, pas d'exécution.
+        if s.audit.write(event("started")).await.is_err() {
+            return Ok(CallToolResult::structured_error(json!({
+                "error": "journal d'audit indisponible : commande non exécutée"
+            })));
+        }
+        tracing::info!(client = %client, %id, command = ?p.command, "commande lancée");
 
         let timeout = p
             .timeout_secs
@@ -141,41 +158,27 @@ impl ShellServer {
 
         match exec::run(&s.exec, &p.command, &workdir, Duration::from_secs(timeout)).await {
             Ok(out) => {
-                s.audit
+                let _ = s
+                    .audit
                     .write(AuditEvent {
-                        ts: audit::now(),
-                        client: &client,
-                        ip: &ip,
-                        tool: "run_command",
-                        command: Some(&p.command),
-                        workdir: Some(&wd),
-                        outcome: "executed",
-                        reason: None,
                         exit_code: out.exit_code,
                         timed_out: Some(out.timed_out),
                         duration_ms: Some(out.duration_ms),
+                        ..event("executed")
                     })
                     .await;
-                tracing::info!(client = %client, command = %p.command, exit = ?out.exit_code, "commande exécutée");
+                tracing::info!(client = %client, %id, exit = ?out.exit_code, timed_out = out.timed_out, "commande terminée");
                 let value = serde_json::to_value(&out)
                     .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
                 Ok(CallToolResult::structured(value))
             }
             Err(e) => {
                 let reason = format!("lancement impossible : {e}");
-                s.audit
+                let _ = s
+                    .audit
                     .write(AuditEvent {
-                        ts: audit::now(),
-                        client: &client,
-                        ip: &ip,
-                        tool: "run_command",
-                        command: Some(&p.command),
-                        workdir: Some(&wd),
-                        outcome: "error",
                         reason: Some(&reason),
-                        exit_code: None,
-                        timed_out: None,
-                        duration_ms: None,
+                        ..event("error")
                     })
                     .await;
                 Ok(CallToolResult::structured_error(json!({ "error": reason })))
@@ -207,10 +210,18 @@ impl ShellServer {
             default_timeout_secs: s.exec.default_timeout_secs,
             max_timeout_secs: s.exec.max_timeout_secs,
             max_output_bytes: s.exec.max_output_bytes,
-            rules: "Chaque segment (séparé par | ; && || & ou retour ligne) doit correspondre entièrement \
-                    à une regex de 'allow'. Les motifs 'deny' sont testés sur la commande entière et priment. \
-                    $(...), backticks, <(...), >(...) et la mise en arrière-plan (&) sont toujours refusés. \
-                    Le timeout couvre toute l'exécution : tout processus restant est tué à la fin."
+            rules: if s.exec.allow_all {
+                "allow_all = true : la liste blanche est désactivée. Toute commande est acceptée, \
+                 sauf si elle contient un motif de 'deny' (testé sur la commande entière). \
+                 Le timeout couvre toute l'exécution : tout processus restant est tué à la fin."
+            } else {
+                "Chaque segment (séparé par | ; && || ou retour ligne) doit correspondre entièrement \
+                 à une regex de 'allow'. Les motifs 'deny' sont testés sur la commande entière et priment. \
+                 Toujours refusés : les expansions ($VAR, ${...}, $(...), backticks, <(...), >(...)), \
+                 la mise en arrière-plan (&), les caractères de contrôle, espaces et chiffres non ASCII ; \
+                 les redirections > < aussi, sauf allow_redirections. \
+                 Le timeout couvre toute l'exécution : tout processus restant est tué à la fin."
+            }
                 .into(),
         })
     }

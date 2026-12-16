@@ -2,15 +2,24 @@
 //!
 //! Règles, dans l'ordre :
 //! 1. la liste noire (`deny`) est testée sur la commande entière : un motif trouvé = refus ;
-//! 2. hors `allow_all`, les substitutions `$(...)`, `` `...` ``, `<(...)`, `>(...)` sont refusées ;
-//! 3. hors `allow_redirections`, les redirections `>` et `<` sont refusées ;
-//! 4. la mise en arrière-plan (`&` seul) est refusée : un processus détaché
-//!    survivrait à la requête et échapperait au timeout ;
-//! 5. la commande est découpée sur `;` `&&` `||` `|` `|&` et retour ligne :
+//! 2. hors `allow_all`, les caractères que la regex et le shell ne lisent pas de la même
+//!    façon sont refusés (caractères de contrôle, espaces et chiffres non ASCII) ;
+//! 3. hors `allow_all`, toute expansion du shell est refusée : `$(...)`, `` `...` ``,
+//!    `<(...)`, `>(...)`, mais aussi `$VAR`, `${...}`, `$[...]` et `$'...'`. Un `$` n'est
+//!    accepté qu'en fin de mot (`grep "erreur$"`) ;
+//! 4. hors `allow_redirections`, les redirections `>` et `<` sont refusées ;
+//! 5. la mise en arrière-plan (`&` seul, et `&>` que dash lit comme `&` puis `>`) est
+//!    refusée : un processus détaché survivrait à la requête ;
+//! 6. la commande est découpée sur `;` `&&` `||` `|` `|&` et retour ligne :
 //!    CHAQUE segment doit correspondre entièrement à un motif de `allow`.
 //!
 //! Le découpage est volontairement naïf (il ignore les guillemets) : il ne peut que
 //! rendre la vérification plus stricte, jamais plus permissive.
+//!
+//! Pourquoi refuser tout `$` : interdire `$(` ne suffit pas. bash exécute une commande
+//! à partir d'une simple expansion de paramètre, par exemple `${x:=\$\(id\)}${x@P}`
+//! (affectation puis expansion « invite ») ou `${HOME:x}` (indice évalué comme une
+//! expression arithmétique, dont les indices de tableau sont eux-mêmes expansés).
 
 use crate::config::ExecConfig;
 use anyhow::{Context, Result};
@@ -52,6 +61,9 @@ impl Policy {
 
     /// Ok(()) si la commande est autorisée, sinon la raison du refus.
     pub fn check(&self, command: &str) -> std::result::Result<(), String> {
+        // `raw` est ce que le shell recevra ; le contrôle des caractères porte dessus,
+        // avant tout `trim` (qui retire aussi les espaces non ASCII).
+        let raw = command;
         let command = command.trim();
         if command.is_empty() {
             return Err("commande vide".into());
@@ -67,10 +79,21 @@ impl Policy {
         if self.allow_all {
             return Ok(());
         }
+        if let Some(c) = raw.chars().find(|c| is_ambiguous(*c)) {
+            return Err(format!(
+                "caractère interdit : U+{:04X} (contrôle, espace ou chiffre non ASCII)",
+                c as u32
+            ));
+        }
         for sub in ["$(", "`", "<(", ">("] {
             if command.contains(sub) {
                 return Err(format!("substitution interdite : {sub}"));
             }
+        }
+        if has_expansion(command) {
+            return Err("expansion `$` interdite ($VAR, ${...}, $[...], $'...') : \
+                 un `$` n'est accepté qu'en fin de mot"
+                .into());
         }
         if !self.allow_redirections && (command.contains('>') || command.contains('<')) {
             return Err("redirections > < interdites (allow_redirections = false)".into());
@@ -90,10 +113,33 @@ impl Policy {
     }
 }
 
+/// Caractères lus différemment par la regex et par le shell (ou par l'administrateur
+/// qui relit le journal) : caractères de contrôle autres que tabulation et retour ligne,
+/// espaces non ASCII (`\s` les accepte, le shell les colle au mot), chiffres non ASCII
+/// (`\d` les accepte).
+fn is_ambiguous(c: char) -> bool {
+    (c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
+        || (!c.is_ascii() && (c.is_whitespace() || c.is_numeric()))
+}
+
+/// Vrai si la commande contient un `$` qui peut ouvrir une expansion, c'est-à-dire
+/// suivi d'autre chose que la fin de la commande, un blanc ou `"`.
+fn has_expansion(cmd: &str) -> bool {
+    let mut chars = cmd.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '$' && !matches!(chars.peek(), None | Some(' ' | '\t' | '\n' | '\r' | '"')) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Découpe sur `;` `&&` `||` `|` `|&` et retour ligne.
 ///
-/// Un `&` qui fait partie d'une redirection (`2>&1`, `<&`, `&>`, `&>>`) n'est pas un
-/// séparateur. Tout autre `&` seul est une mise en arrière-plan : refusée.
+/// Un `&` qui suit `>` ou `<` (`2>&1`, `>&2`, `<&3`) fait partie d'une redirection :
+/// ce n'est pas un séparateur. Tout autre `&` seul est une mise en arrière-plan,
+/// refusée. C'est aussi le cas de `&>` : bash y lit une redirection, mais dash
+/// (`/bin/sh` sous Debian) y lit `&` puis `>`.
 fn split_segments(cmd: &str) -> std::result::Result<Vec<String>, String> {
     let chars: Vec<char> = cmd.chars().collect();
     let mut out = Vec::new();
@@ -116,7 +162,10 @@ fn split_segments(cmd: &str) -> std::result::Result<Vec<String>, String> {
                 out.push(std::mem::take(&mut cur));
                 i += 1;
             }
-            '&' if matches!(prev, Some('>') | Some('<')) || next == Some('>') => cur.push(c),
+            '&' if matches!(prev, Some('>') | Some('<')) => cur.push(c),
+            '&' if next == Some('>') => {
+                return Err("`&>` interdit : écrire `> fichier 2>&1`".into());
+            }
             '&' => return Err("mise en arrière-plan `&` interdite".into()),
             _ => cur.push(c),
         }
@@ -192,8 +241,76 @@ mod tests {
             split_segments("a 2>&1 |& b && c || d; e").unwrap(),
             vec!["a 2>&1 ", " b ", " c ", " d", " e"]
         );
-        assert!(split_segments("a &> f").is_ok());
+        assert!(split_segments("a >&2").is_ok());
         assert!(split_segments("a & b").is_err());
+        // dash lit `a &> f` comme `a &` puis `> f` : refusé quel que soit le shell.
+        assert!(split_segments("a &> f").is_err());
+        assert!(split_segments("a &>> f").is_err());
+    }
+
+    #[test]
+    fn parameter_expansion_refused() {
+        // Motif volontairement large, comme `df -h( \S+)?` de l'ancienne config d'exemple.
+        let p = policy(&[r"df -h( \S+)?", r"echo .*", r"grep \S+"], &[], false);
+        // Exécution de commande sans `$(` : affectation puis expansion « invite ».
+        assert!(p.check(r"df -h ${x:=\$\(id\)}${x@P}").is_err());
+        // Indice de sous-chaîne évalué comme expression arithmétique.
+        assert!(p.check(r"df -h ${x:=a[\$\(id\)]}${HOME:x}").is_err());
+        // Ancienne syntaxe arithmétique de bash.
+        assert!(p.check(r"df -h ${x:=a[\$\(id\)]}$[x]").is_err());
+        // Variables, paramètres spéciaux, guillemets ANSI-C (octets arbitraires).
+        for cmd in [
+            "echo $HOME",
+            "echo ${HOME}",
+            "echo $1",
+            "echo $?",
+            "echo $$",
+            "echo $@",
+            "echo $_",
+            r"grep $'\x2dre.'",
+            "echo a$b",
+            "echo $(id)",
+        ] {
+            assert!(p.check(cmd).is_err(), "aurait dû être refusée : {cmd}");
+        }
+        // Un `$` de fin de mot reste littéral pour le shell.
+        assert!(p.check(r#"grep "erreur$""#).is_ok());
+        assert!(p.check("grep erreur$").is_ok());
+        assert!(p.check("echo 5$ de plus").is_ok());
+        assert!(p.check("echo a$\necho b").is_ok());
+    }
+
+    #[test]
+    fn ambiguous_characters_refused() {
+        let p = policy(&[r"pct config \d+", r"hostname", r"echo .*"], &[], false);
+        assert!(p.check("pct config 100").is_ok());
+        // `\d` accepte les chiffres de toutes les écritures : pas la politique.
+        assert!(p.check("pct config ١٢٣").is_err());
+        // Espace insécable : pour le shell, il fait partie du nom de la commande.
+        assert!(p.check("hostname\u{a0}").is_err());
+        assert!(p.check("\u{a0}hostname").is_err());
+        assert!(p.check("echo a\u{2028}b").is_err());
+        // Séquences d'échappement de terminal, retour arrière.
+        assert!(p.check("echo \u{1b}[2J").is_err());
+        assert!(p.check("echo a\u{8}b").is_err());
+        // Tabulation et lettres accentuées restent permises.
+        assert!(p.check("echo été\tfini").is_ok());
+        assert!(p.check("  hostname\t").is_ok());
+    }
+
+    #[test]
+    fn allow_all_only_applies_deny() {
+        let cfg = ExecConfig {
+            allow_all: true,
+            deny: vec![r"\brm\b".into()],
+            ..ExecConfig::for_tests()
+        };
+        let p = Policy::new(&cfg).unwrap();
+        assert!(p
+            .check("echo $HOME > /tmp/x & echo «\u{a0}fini\u{a0}»")
+            .is_ok());
+        assert!(p.check("rm -rf /").is_err());
+        assert!(p.check("echo a\0b").is_err());
     }
 
     #[test]

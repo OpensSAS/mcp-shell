@@ -158,13 +158,40 @@ impl Config {
     }
 }
 
-/// Avertit si la config (qui contient les empreintes de jetons et la politique) est lisible par tous.
+/// Avertit si la configuration peut être modifiée par quelqu'un d'autre que root.
+///
+/// Le cas qui compte : les commandes de l'agent tournent sous l'utilisateur du service.
+/// Si cet utilisateur peut écrire le fichier (ou le remplacer, en écrivant dans son
+/// répertoire), une commande autorisée peut élargir la liste blanche ou ajouter un jeton.
+/// Droits attendus : fichier root:mcp-shell 0640, répertoire root:mcp-shell 0750.
 fn check_permissions(path: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-    if let Ok(meta) = std::fs::metadata(path) {
-        if meta.permissions().mode() & 0o002 != 0 {
-            tracing::warn!("{} est modifiable par tous : n'importe quel utilisateur pourrait élargir la liste blanche", path.display());
+    let euid = unsafe { libc::geteuid() };
+    let egid = unsafe { libc::getegid() };
+    let dir = path.parent().filter(|d| !d.as_os_str().is_empty());
+    for target in std::iter::once(path).chain(dir) {
+        if let Some(why) = writable_by(target, euid, egid) {
+            tracing::warn!(
+                "{} est modifiable par {why} : une commande pourrait élargir la liste blanche \
+                 ou ajouter un jeton (attendu : propriétaire root, pas d'écriture pour le groupe)",
+                target.display()
+            );
         }
+    }
+}
+
+/// Qui, hors root, peut écrire `path` : tout le monde, ou l'utilisateur `uid`/`gid`.
+fn writable_by(path: &Path, uid: u32, gid: u32) -> Option<&'static str> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::metadata(path).ok()?;
+    let mode = meta.mode();
+    if mode & 0o002 != 0 {
+        Some("tous les utilisateurs")
+    } else if uid != 0
+        && ((meta.uid() == uid && mode & 0o200 != 0) || (meta.gid() == gid && mode & 0o020 != 0))
+    {
+        Some("l'utilisateur du service")
+    } else {
+        None
     }
 }
 
@@ -184,5 +211,51 @@ impl ExecConfig {
             allow: Vec::new(),
             deny: Vec::new(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    #[test]
+    fn detects_who_can_write_the_config() {
+        let path = std::env::temp_dir().join(format!("mcp-shell-cfg-{}", std::process::id()));
+        std::fs::write(&path, "x").unwrap();
+        let meta = std::fs::metadata(&path).unwrap();
+        let (owner, group) = (meta.uid(), meta.gid());
+        let chmod =
+            |m| std::fs::set_permissions(&path, std::fs::Permissions::from_mode(m)).unwrap();
+        // Un autre utilisateur non root, d'un autre groupe.
+        let (other, other_group) = (owner + 4242, group + 4242);
+
+        chmod(0o640);
+        assert_eq!(writable_by(&path, other, other_group), None);
+        assert_eq!(writable_by(&path, other, group), None);
+        // Le service tourne sous le propriétaire du fichier.
+        if owner != 0 {
+            assert_eq!(
+                writable_by(&path, owner, group),
+                Some("l'utilisateur du service")
+            );
+        }
+        // root peut toujours écrire : rien à signaler.
+        assert_eq!(writable_by(&path, 0, 0), None);
+
+        chmod(0o660);
+        assert_eq!(
+            writable_by(&path, other, group),
+            Some("l'utilisateur du service")
+        );
+        assert_eq!(writable_by(&path, other, other_group), None);
+
+        chmod(0o646);
+        assert_eq!(
+            writable_by(&path, other, other_group),
+            Some("tous les utilisateurs")
+        );
+
+        std::fs::remove_file(&path).unwrap();
     }
 }

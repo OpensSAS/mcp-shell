@@ -29,21 +29,25 @@ L'agent ne détient ni clé SSH ni mot de passe : seulement l'URL et un jeton. I
 
 Dans l'ordre :
 
-1. **IP** : hors `allowed_ips` → 403.
+1. **IP** : hors `allowed_ips` → connexion fermée dès son ouverture, avant TLS et avant toute requête (y compris `/health`).
 2. **Jeton** : absent ou inconnu → 401 (après 500 ms, contre la force brute).
 3. **Liste noire** (`deny`) : regex cherchées dans la commande entière. Un motif trouvé = refus, quoi que dise la liste blanche.
-4. **Substitutions** `$(…)`, `` `…` ``, `<(…)`, `>(…)` : toujours refusées.
-5. **Redirections** `>` `<` : refusées sauf `allow_redirections = true`.
-6. **Mise en arrière-plan** `&` : toujours refusée (`&&`, `|&`, `2>&1` restent possibles).
-7. **Liste blanche** (`allow`) : la commande est découpée sur `|` `|&` `;` `&&` `||` et retour ligne. **Chaque segment** doit correspondre **entièrement** à une regex (l'ancrage `^…$` est ajouté automatiquement).
+4. **Caractères ambigus** : caractères de contrôle, espaces et chiffres non ASCII (que `\s` et `\d` accepteraient, mais que le shell lit autrement) : refusés.
+5. **Expansions du shell** : `$(…)`, `` `…` ``, `<(…)`, `>(…)`, mais aussi `$VAR`, `${…}`, `$[…]`, `$'…'` : toujours refusées. Un `$` n'est accepté qu'en fin de mot (`grep "erreur$"`). Interdire `$(` ne suffirait pas : bash sait exécuter une commande à partir d'une simple expansion de variable.
+6. **Redirections** `>` `<` : refusées sauf `allow_redirections = true`.
+7. **Mise en arrière-plan** `&` : toujours refusée, ainsi que `&>` (`&&`, `|&`, `2>&1` restent possibles).
+8. **Liste blanche** (`allow`) : la commande est découpée sur `|` `|&` `;` `&&` `||` et retour ligne. **Chaque segment** doit correspondre **entièrement** à une regex (l'ancrage `^…$` est ajouté automatiquement).
 
-Exemple avec `allow = ['sudo -n /usr/sbin/pct list', 'grep -i \w+']` :
+Avec `allow_all = true`, seules les règles 1 à 3 s'appliquent : voir [Modèle de sécurité et limites](#modèle-de-sécurité-et-limites).
+
+Exemple avec `allow = ['sudo -n /usr/sbin/pct list', 'grep -i [A-Za-z0-9_]+']` :
 
 | Commande | Résultat |
 |---|---|
 | `sudo -n /usr/sbin/pct list \| grep -i running` | autorisée |
 | `sudo -n /usr/sbin/pct list; reboot` | refusée (`reboot`) |
 | `sudo -n /usr/sbin/pct list $(id)` | refusée (substitution) |
+| `sudo -n /usr/sbin/pct list \| grep -i $HOME` | refusée (expansion) |
 | `sudo -n /usr/sbin/pct list &` | refusée (arrière-plan) |
 
 Le découpage ignore les guillemets : il ne peut que rendre la vérification plus stricte.
@@ -53,6 +57,19 @@ Le découpage ignore les guillemets : il ne peut que rendre la vérification plu
 - Shell lancé avec un environnement vidé (`PATH` fixé par la config, `LANG=C.UTF-8`), stdin fermé.
 - **Timeout** : une échéance unique couvre l'exécution et la lecture de la sortie. À l'échéance, ou dès que le shell se termine, tout le groupe de processus est tué (le shell et ses enfants) : rien ne survit à la requête.
 - **Sortie** plafonnée à `max_output_bytes` par flux ; le reste est lu et jeté.
+- **Audit avant exécution** : la commande est inscrite au journal d'audit (`started`) avant d'être lancée. Si le journal ne peut pas être écrit (disque plein, droits), la commande n'est pas exécutée.
+- Les capacités du service (`CAP_NET_BIND_SERVICE` de l'unité systemd) ne sont pas transmises aux commandes.
+
+### Modèle de sécurité et limites
+
+Ce que mcp-shell garantit, et ce qu'il ne garantit pas :
+
+- **Le jeton vaut ce que la liste blanche et sudoers permettent.** Avec `allow_all = true` et un sudoers large (`NOPASSWD: ALL`), le jeton est un accès root à la machine : il n'y a plus que le filtre IP, TLS et le secret du jeton. La liste `deny` n'est pas une barrière (elle se contourne : `r\m`, `/bin/r?`…).
+- **Un agent IA suit ce qu'il lit.** S'il consulte des pages web, des tickets, des courriels ou des journaux contenant un texte piégé, ce texte peut lui faire lancer des commandes (injection d'instructions). Plus ses droits sont larges, plus c'est grave : gardez la liste blanche pour les agents qui lisent du contenu extérieur, et une approbation humaine pour les actions.
+- **Les commandes tournent sous le même utilisateur que le service** (`mcp-shell`). Elles peuvent donc lire ce que le service lit : la clé privée TLS (avec `--pve-cert`, c'est celle de l'interface Proxmox) et la configuration (les empreintes des jetons, pas les jetons). Elles peuvent aussi arrêter le service, et modifier ou effacer `audit.jsonl`. Le service protège sa mémoire (jetons des requêtes en cours) contre la lecture par ces commandes, et sous liste blanche aucune des commandes d'exemple ne lit de fichier ; ces points comptent dès que vous autorisez `cat`, `tail fichier`, ou `allow_all`.
+- **Audit infalsifiable** : sous systemd, chaque commande est aussi tracée dans le journal du service (`journalctl -u mcp-shell`, lignes « commande lancée » et « commande terminée »), que l'utilisateur `mcp-shell` ne peut pas réécrire. Si l'agent a un accès root, envoyez le journal hors de la machine (`journald` vers un serveur distant, ou `rsyslog`).
+- **Processus détachés** : une commande autorisée à lancer `setsid`, `nohup`, `systemd-run` ou un service laisse des processus qui survivent à la requête. C'est voulu pour une tâche longue, mais ils échappent au timeout.
+- **Répertoire de travail** : le client choisit `workdir`. Une regex qui accepte un chemin relatif ou une option (`grep -r`) lit donc où il veut.
 
 ## 2. Installation
 
@@ -195,19 +212,22 @@ mcp-shell check -c /etc/mcp-shell/config.toml --command "sudo -n /usr/sbin/pct l
 
 ### Bonnes pratiques
 
-- Écrivez des regex **étroites** : `pct config \d+` plutôt que `pct .*`.
+- Écrivez des regex **étroites** : `pct config [0-9]+` plutôt que `pct .*`.
+- Préférez des classes de caractères **explicites** (`[0-9]`, `[A-Za-z0-9_.-]`) à `\S`, `.`, `\w`, `\d` : `\S` et `.` acceptent guillemets, antislash et jokers du shell (`*`, `?`), `\w` et `\d` acceptent toutes les écritures Unicode.
+- Un argument libre ne doit **pas pouvoir commencer par `-`** : ce serait une option. `grep [\w.-]+` accepte `grep -re.` (lecture de tous les fichiers du répertoire courant) ; `systemctl status [\w.@-]+` accepte `-Hroot@hôte` (connexion SSH sortante). Imposez le premier caractère : `[A-Za-z0-9_.][A-Za-z0-9_.-]*`.
+- Pas de chemin relatif dans un motif : le client choisit le répertoire de travail.
 - Les commandes root passent par `sudo -n /chemin/absolu` et doivent figurer **à l'identique** dans `/etc/sudoers.d/mcp-shell`. La liste blanche filtre ce que l'agent demande ; sudoers limite ce que le système accepte.
 - Dans sudoers, n'utilisez **pas** le joker `*` dans les arguments : il accepte aussi les espaces, donc des options en plus (`pct config [0-9]*` laisse passer `pct config 100 --current`). Utilisez une regex ancrée, équivalente à celle de `allow` : `/usr/sbin/pct ^config [0-9]+$` (sudo ≥ 1.9.10 : Debian 12 / Proxmox 8, Alpine 3.16+). Testez avec `sudo -l -U mcp-shell /usr/sbin/pct config 100`.
 - N'autorisez jamais un interpréteur ou un lanceur générique : `bash`, `sh`, `python`, `perl`, `eval`, `xargs`, `find -exec`, `pct exec`, `pct enter`, `qm guest exec`. Chacun contourne la liste blanche.
-- Gardez une liste noire de sécurité (`rm`, `dd`, `mkfs`, `reboot`, `curl`, `wget`…) même si la liste blanche ne les autorise pas : elle protège contre une regex trop large ajoutée plus tard.
+- Gardez une liste noire de sécurité (`rm`, `dd`, `mkfs`, `reboot`, `curl`, `wget`…) même si la liste blanche ne les autorise pas : elle rattrape une regex trop large ajoutée plus tard. Ce n'est qu'un garde-fou contre les erreurs, pas une protection contre un agent qui cherche à la contourner.
 
 ### Passer aux actions (phase 2)
 
 Ajoutez une à une les commandes d'action, par exemple :
 
 ```toml
-'sudo -n /usr/sbin/pct snapshot \d+ agent-\d{8}-\d{4}',
-'sudo -n /usr/sbin/pct start \d+',
+'sudo -n /usr/sbin/pct snapshot [0-9]+ agent-[0-9]{8}-[0-9]{4}',
+'sudo -n /usr/sbin/pct start [0-9]+',
 ```
 
 avec les entrées sudoers correspondantes, par exemple :
@@ -251,7 +271,7 @@ Un serveur = une entrée (`pve-opens`, `pve-qualitia`…). Dans les instructions
 | Quoi | Où |
 |---|---|
 | Service (démarrage, refus, erreurs) | `journalctl -u mcp-shell` (systemd) ou `/var/log/mcp-shell/service.log` (OpenRC) |
-| Audit (un appel = une ligne JSON) | `/var/log/mcp-shell/audit.jsonl` |
+| Audit (JSON, une ligne par événement) | `/var/log/mcp-shell/audit.jsonl` |
 
 ```bash
 # Commandes refusées du jour
@@ -259,6 +279,8 @@ grep '"outcome":"denied"' /var/log/mcp-shell/audit.jsonl | grep "$(date -u +%F)"
 # Activité d'un client
 grep '"client":"paperclip"' /var/log/mcp-shell/audit.jsonl | tail -n 20
 ```
+
+Une commande refusée produit une ligne (`"outcome":"denied"`). Une commande acceptée en produit deux, avec le même `id` : `started` **avant** l'exécution, puis `executed` (code de retour, durée) ou `error`. Une ligne `started` sans suite signale une commande interrompue par l'arrêt du service ou de la machine : c'est souvent elle qui l'a provoqué.
 
 Niveau de détail : variable `RUST_LOG` (ex. `RUST_LOG=mcp_shell=debug`) dans le service.
 
@@ -290,7 +312,10 @@ tar xzf mcp-shell-X.Y.Z-x86_64-linux.tar.gz && cd mcp-shell-X.Y.Z && ./install.s
 |---|---|---|
 | Le service refuse de démarrer : « pas de section [tls] » | Ni `[tls]` ni `allow_plain_http` | Ajouter le certificat, ou passer derrière un proxy local |
 | « chargement TLS » au démarrage | Chemin faux ou fichiers illisibles par `mcp-shell` | `sudo -u mcp-shell cat /etc/mcp-shell/privkey.pem >/dev/null` |
-| Client : 403 | IP hors `allowed_ips` | Vérifier l'IP vue dans `journalctl -u mcp-shell` |
+| Client : connexion fermée sans réponse (« connection reset », « empty reply ») | IP hors `allowed_ips` | Lancer avec `RUST_LOG=mcp_shell=debug` : l'IP refusée apparaît dans `journalctl -u mcp-shell` |
+| `journal d'audit indisponible : commande non exécutée` | `audit.jsonl` impossible à écrire (disque plein, droits) | `df -h /var/log`, droits de `/var/log/mcp-shell` (propriétaire `mcp-shell`) |
+| `expansion $ interdite` | La commande contient `$VAR`, `${…}`… | Écrire la valeur en clair ; un `$` n'est accepté qu'en fin de mot |
+| Avertissement « … est modifiable par l'utilisateur du service » | Configuration appartenant à `mcp-shell` | `chown root:mcp-shell /etc/mcp-shell /etc/mcp-shell/config.toml`, modes `0750` et `0640` |
 | Client : 401 | Jeton faux, ou en-tête sans `Bearer ` | Regénérer un jeton, vérifier `claude mcp list` |
 | « l'empreinte vaut encore 000…0 » au démarrage | Empreinte d'exemple non remplacée | `mcp-shell gen-token`, coller la valeur `sha256` dans `[[tokens]]` |
 | Client : erreur sur l'en-tête Host | Nom utilisé absent de `allowed_hosts` | Ajouter le nom, avec et sans port |

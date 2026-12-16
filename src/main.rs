@@ -7,12 +7,23 @@ mod tools;
 
 use anyhow::{Context, Result};
 use axum::{middleware, routing::get, Router};
-use axum_server::{tls_rustls::RustlsConfig, Handle};
+use axum_server::{
+    tls_rustls::{RustlsAcceptor, RustlsConfig},
+    Handle,
+};
 use clap::{Parser, Subcommand};
+use hyper_util::{
+    rt::{TokioExecutor, TokioTimer},
+    server::conn::auto::Builder,
+};
 use rmcp::transport::streamable_http_server::{
     session::local::LocalSessionManager, StreamableHttpServerConfig, StreamableHttpService,
 };
 use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
+
+/// Délai accordé à un client pour envoyer les en-têtes d'une requête. Sans lui, une
+/// connexion muette resterait ouverte indéfiniment, avant même l'authentification.
+const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Parser)]
 #[command(
@@ -81,6 +92,12 @@ async fn main() -> Result<()> {
 }
 
 async fn serve(config_path: PathBuf) -> Result<()> {
+    // Les commandes de l'agent tournent sous le même utilisateur que ce processus.
+    // Non « dumpable », sa mémoire (jetons des requêtes en cours, clé TLS) n'est plus
+    // lisible par elles via /proc/<pid>/mem ou ptrace, et il ne produit pas de core.
+    // L'attribut est remis à zéro par execve : les commandes ne sont pas concernées.
+    unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) };
+
     let cfg = config::Config::load(&config_path)?;
     let policy = policy::Policy::new(&cfg.exec)?;
     let auth_state = Arc::new(auth::AuthState::new(&cfg.tokens, cfg.allowed_ips.clone())?);
@@ -118,10 +135,13 @@ async fn serve(config_path: PathBuf) -> Result<()> {
         http_cfg,
     );
 
+    // /health est sans jeton (supervision), mais derrière le filtre IP comme le reste :
+    // le filtre est appliqué à l'acceptation de la connexion (auth::IpFilter).
     let app = Router::new()
         .nest_service("/mcp", mcp)
         .layer(middleware::from_fn_with_state(auth_state, auth::middleware))
         .route("/health", get(|| async { "ok\n" }));
+    let ip_filter = auth::IpFilter::new(cfg.allowed_ips.clone());
     let make = app.into_make_service_with_connect_info::<SocketAddr>();
 
     let handle = Handle::new();
@@ -129,7 +149,12 @@ async fn serve(config_path: PathBuf) -> Result<()> {
 
     match &cfg.tls {
         Some(tls) => {
-            let _ = rustls::crypto::ring::default_provider().install_default();
+            // rustls >= 0.23.48 marque le fournisseur ring comme déprécié (pas d'échange
+            // de clés post-quantique). Il reste sûr et maintenu ; aws-lc-rs imposerait une
+            // chaîne de compilation C pour la cible musl statique.
+            #[allow(deprecated)]
+            let provider = rustls::crypto::ring::default_provider();
+            let _ = provider.install_default();
             let rustls_cfg = RustlsConfig::from_pem_file(&tls.cert, &tls.key)
                 .await
                 .with_context(|| {
@@ -146,23 +171,42 @@ async fn serve(config_path: PathBuf) -> Result<()> {
                 Duration::from_secs(tls.reload_interval_secs.max(60)),
             ));
             tracing::info!("écoute HTTPS sur {} (endpoint /mcp)", cfg.listen);
-            axum_server::bind_rustls(cfg.listen, rustls_cfg)
-                .handle(handle)
-                .serve(make)
-                .await?;
+            // Le filtre IP passe avant la négociation TLS.
+            let mut server = axum_server::bind(cfg.listen)
+                .acceptor(RustlsAcceptor::new(rustls_cfg).acceptor(ip_filter))
+                .handle(handle);
+            limit_header_read(server.http_builder());
+            server.serve(make).await?;
         }
         None => {
-            tracing::warn!(
-                "écoute en HTTP clair sur {} : à réserver à un reverse proxy local",
-                cfg.listen
-            );
-            axum_server::bind(cfg.listen)
-                .handle(handle)
-                .serve(make)
-                .await?;
+            if cfg.listen.ip().is_loopback() {
+                tracing::warn!(
+                    "écoute en HTTP clair sur {} : à réserver à un reverse proxy local",
+                    cfg.listen
+                );
+            } else {
+                tracing::warn!(
+                    "écoute en HTTP clair sur {} (adresse non locale) : les jetons et les \
+                     commandes circulent EN CLAIR sur le réseau. Écoutez sur 127.0.0.1 \
+                     derrière un reverse proxy, ou ajoutez [tls]",
+                    cfg.listen
+                );
+            }
+            let mut server = axum_server::bind(cfg.listen)
+                .acceptor(ip_filter)
+                .handle(handle);
+            limit_header_read(server.http_builder());
+            server.serve(make).await?;
         }
     }
     Ok(())
+}
+
+fn limit_header_read(builder: &mut Builder<TokioExecutor>) {
+    builder
+        .http1()
+        .timer(TokioTimer::new())
+        .header_read_timeout(HEADER_READ_TIMEOUT);
 }
 
 async fn reload_tls(cfg: RustlsConfig, cert: PathBuf, key: PathBuf, every: Duration) {
