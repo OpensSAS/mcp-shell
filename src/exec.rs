@@ -54,6 +54,22 @@ pub async fn run(
     if let Ok(home) = std::env::var("HOME") {
         cmd.env("HOME", home);
     }
+    // Les capacités ambiantes du service (AmbientCapabilities= de l'unité systemd, pour
+    // écouter sur un port < 1024) ne sont pas destinées aux commandes : sans ceci, elles
+    // en hériteraient. sudo n'est pas concerné (binaire setuid, capacités de root).
+    // SAFETY : prctl est un simple appel système, sûr entre fork et exec.
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::prctl(
+                libc::PR_CAP_AMBIENT,
+                libc::PR_CAP_AMBIENT_CLEAR_ALL,
+                0,
+                0,
+                0,
+            );
+            Ok(())
+        });
+    }
 
     let mut child = cmd.spawn()?;
     let pgid = child.id().map(|p| p as libc::pid_t);
@@ -173,6 +189,12 @@ mod tests {
             assert!(allowed.contains(&key), "variable héritée : {line}");
         }
         assert!(out.stdout.contains("LC_ALL=C.UTF-8"));
+    }
+
+    #[tokio::test]
+    async fn no_ambient_capability_is_inherited() {
+        let out = sh("grep CapAmb /proc/self/status", 5).await;
+        assert_eq!(out.stdout.trim(), "CapAmb:\t0000000000000000");
     }
 
     #[tokio::test]

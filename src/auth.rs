@@ -6,10 +6,64 @@ use axum::{
     middleware::Next,
     response::{IntoResponse, Response},
 };
+use axum_server::accept::Accept;
 use ipnet::IpNet;
 use sha2::{Digest, Sha256};
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    future::{ready, Ready},
+    io,
+    net::{IpAddr, SocketAddr},
+    sync::Arc,
+    time::Duration,
+};
 use subtle::ConstantTimeEq;
+use tokio::net::TcpStream;
+
+/// Vrai si `ip` appartient à l'un des réseaux (liste vide = toutes les IP).
+///
+/// Une adresse IPv4 reçue sur une socket IPv6 (`::ffff:203.0.113.10`, écoute sur `[::]`)
+/// est comparée sous sa forme IPv4.
+pub fn ip_allowed(allowed: &[IpNet], ip: IpAddr) -> bool {
+    let ip = ip.to_canonical();
+    allowed.is_empty() || allowed.iter().any(|n| n.contains(&ip))
+}
+
+/// Filtre IP appliqué dès l'acceptation de la connexion TCP, avant la négociation TLS
+/// et avant toute lecture HTTP : une IP hors liste n'atteint ni rustls, ni `/health`,
+/// et ne peut pas garder de connexion ouverte.
+#[derive(Clone)]
+pub struct IpFilter {
+    allowed: Arc<Vec<IpNet>>,
+}
+
+impl IpFilter {
+    pub fn new(allowed: Vec<IpNet>) -> Self {
+        Self {
+            allowed: Arc::new(allowed),
+        }
+    }
+}
+
+impl<S> Accept<TcpStream, S> for IpFilter {
+    type Stream = TcpStream;
+    type Service = S;
+    type Future = Ready<io::Result<(TcpStream, S)>>;
+
+    fn accept(&self, stream: TcpStream, service: S) -> Self::Future {
+        ready(match stream.peer_addr() {
+            Ok(peer) if ip_allowed(&self.allowed, peer.ip()) => Ok((stream, service)),
+            Ok(peer) => {
+                // Niveau debug : un balayage de ports ne doit pas remplir les journaux.
+                tracing::debug!(ip = %peer.ip(), "connexion refusée : IP hors liste");
+                Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "IP hors liste",
+                ))
+            }
+            Err(e) => Err(e),
+        })
+    }
+}
 
 /// Identité du client, injectée dans les extensions de la requête HTTP.
 #[derive(Clone, Debug)]
@@ -62,8 +116,9 @@ pub async fn middleware(
     mut req: Request,
     next: Next,
 ) -> Response {
-    let ip = peer.ip();
-    if !state.allowed_ips.is_empty() && !state.allowed_ips.iter().any(|n| n.contains(&ip)) {
+    let ip = peer.ip().to_canonical();
+    // Déjà filtré à l'acceptation (IpFilter) : seconde barrière.
+    if !ip_allowed(&state.allowed_ips, ip) {
         tracing::warn!(%ip, "connexion refusée : IP hors liste");
         return (StatusCode::FORBIDDEN, "forbidden\n").into_response();
     }
@@ -122,6 +177,27 @@ mod tests {
         assert_eq!(bearer_token("Basic abc"), None);
         assert_eq!(bearer_token("Bearer "), None);
         assert_eq!(bearer_token("Bearerabc"), None);
+    }
+
+    #[test]
+    fn ip_filter() {
+        let nets: Vec<IpNet> = vec![
+            "203.0.113.10/32".parse().unwrap(),
+            "192.168.1.0/24".parse().unwrap(),
+            "2001:db8::/32".parse().unwrap(),
+        ];
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        assert!(ip_allowed(&nets, ip("203.0.113.10")));
+        assert!(ip_allowed(&nets, ip("192.168.1.77")));
+        assert!(ip_allowed(&nets, ip("2001:db8::1")));
+        assert!(!ip_allowed(&nets, ip("203.0.113.11")));
+        assert!(!ip_allowed(&nets, ip("192.168.2.1")));
+        assert!(!ip_allowed(&nets, ip("::1")));
+        // IPv4 vue par une socket IPv6 (écoute sur [::]).
+        assert!(ip_allowed(&nets, ip("::ffff:203.0.113.10")));
+        assert!(!ip_allowed(&nets, ip("::ffff:203.0.113.11")));
+        // Liste vide : pas de filtrage.
+        assert!(ip_allowed(&[], ip("198.51.100.1")));
     }
 
     #[test]

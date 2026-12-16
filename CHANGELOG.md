@@ -5,10 +5,78 @@ Chaque version publiée correspond à un tag `vX.Y.Z` et à une Release GitHub c
 
 ## [Non publié]
 
+## [0.1.4] - 2026-12-16
+
+Version de sécurité, issue d'un audit du projet. **Mise à jour recommandée pour tous**,
+indispensable si vous utilisez la liste blanche avec `shell = "/bin/bash"`.
+
+### À reporter sur vos serveurs
+`install.sh` ne modifie ni votre configuration ni votre sudoers. Après la mise à jour :
+- **`[exec].allow`** : comparez vos motifs à ceux de `packaging/config.example.toml`. Remplacez
+  ceux qui laissent un argument commencer par `-` ou qui utilisent `\S`, `\w`, `\d` :
+  - `df -h( \S+)?` → `df -h( /[A-Za-z0-9_./-]*)?`
+  - `systemctl status [\w.@-]+ --no-pager` → `systemctl status [A-Za-z0-9_@][A-Za-z0-9_.@-]* --no-pager`
+  - `journalctl -u [\w.@-]+ -n \d+ --no-pager` → `journalctl -u [A-Za-z0-9_@][A-Za-z0-9_.@-]* -n [0-9]+ --no-pager`
+  - `grep( -[iEv]+)? [\w.\-]+` → `grep( -[iEv]+)? [A-Za-z0-9_.][A-Za-z0-9_.-]*`
+  - `\d` → `[0-9]` partout.
+- **Outils qui lisent `audit.jsonl`** : nouveau champ `id` et nouvelle valeur
+  `"outcome":"started"` (une commande exécutée produit désormais deux lignes).
+- **Commandes contenant `$VAR`** : elles sont maintenant refusées sous liste blanche ;
+  écrivez la valeur en clair. Sans effet avec `allow_all = true`.
+- **Client hors `allowed_ips`** : la connexion est fermée sans réponse (plus de 403).
+- Sudoers : rien à changer.
+
+### Sécurité
+- **Liste blanche contournable avec bash (critique)** : interdire `$(` ne suffisait pas. Une
+  expansion de paramètre permettait d'exécuter n'importe quelle commande sous l'utilisateur du
+  service dès qu'un motif de `allow` acceptait un argument libre (`df -h( \S+)?` de la
+  configuration d'exemple), par exemple `${x:=\$\(id\)}${x@P}` ou `${HOME:x}`. La liste
+  `deny` et `allow_redirections = false` étaient contournées du même coup. Désormais toute
+  expansion `$…` est refusée sous liste blanche ; un `$` n'est accepté qu'en fin de mot.
+- **Options injectées dans la configuration d'exemple** : `grep [\w.\-]+` acceptait
+  `grep -re.` (lecture de tous les fichiers du répertoire de travail, choisi par le client :
+  clé TLS comprise) ; `systemctl status [\w.@-]+` acceptait `-Hroot@hôte` (connexion SSH
+  sortante). Motifs d'exemple resserrés.
+- **Caractères ambigus refusés** sous liste blanche : caractères de contrôle, espaces et
+  chiffres non ASCII. `\d` acceptait `١٢٣`, et une espace insécable en fin de commande était
+  ignorée par la vérification mais pas par le shell.
+- **Audit** : une commande qui arrêtait le service (ou la machine) ne laissait aucune trace,
+  la ligne étant écrite après l'exécution. Une ligne `started` est maintenant écrite et
+  vidée sur disque **avant** l'exécution ; si elle ne peut pas l'être, la commande n'est pas
+  exécutée. Les erreurs d'écriture (disque plein) n'étaient pas détectées.
+- **Mémoire du service** : une commande pouvait lire `/proc/<pid>/mem` du service (même
+  utilisateur) et y trouver le jeton d'un autre client. Le service n'est plus lisible ainsi.
+- **Capacités** : les commandes héritaient de `CAP_NET_BIND_SERVICE` (unité systemd) et
+  pouvaient écouter sur un port < 1024. Elles n'héritent plus d'aucune capacité.
+- **Filtre IP appliqué à la connexion**, avant TLS : `/health` répondait à toute Internet, et
+  une IP non autorisée pouvait négocier TLS et garder des connexions ouvertes.
+- **Connexions muettes** : une connexion qui n'envoyait pas ses en-têtes restait ouverte
+  indéfiniment, avant authentification. Fermée après 30 s.
+- **Journal d'audit lisible par tous** sous systemd (`LogsDirectory` remettait le répertoire
+  en 0755, fichier en 0644) : `LogsDirectoryMode=0750`, fichier créé en 0640.
+- `&>` refusé : bash y lit une redirection, dash (`/bin/sh`) une mise en arrière-plan.
+- Journal du service : la commande y est écrite échappée (un retour ligne ne peut plus forger
+  une fausse ligne).
+- Avertissement au démarrage si la configuration ou son répertoire sont modifiables par
+  l'utilisateur du service, et si le HTTP en clair écoute sur une adresse non locale.
+- Dépendances : `serde_json` 1.0.157 (RUSTSEC-2026-0649, -0650, -0659 : dépassement de pile
+  sur une entrée JSON piégée), `rmcp` 3.15, `rustls` 0.23.49 ; `chrono` (non maintenu,
+  RUSTSEC-2026-0543) remplacé par `jiff`.
+- Release : le jeton du workflow n'est plus laissé dans `.git/config` pendant la compilation,
+  et le workflow de publication n'utilise plus d'action tierce.
+
+### Corrigé
+- `allowed_ips` : une IPv4 vue par une écoute IPv6 (`listen = "[::]:8443"`,
+  `::ffff:203.0.113.10`) n'était jamais reconnue.
+- `get_policy` : le texte `rules` décrit correctement le cas `allow_all = true`.
+- `install.sh` : `--client`, `--server-name`, `--host` et `--allow-ip` sont validés avant
+  toute modification (un `&` ou un `/` cassait la configuration générée).
+
 ### Modifié
-- Dépendances Rust : `toml` 1.2, `sha2` 0.11, `getrandom` 0.4, `clap` 4.6.9, `anyhow` 1.0.105
+- Dépendances Rust : `toml` 1.2, `sha2` 0.11, `getrandom` 0.4, `clap` 4.6, `anyhow` 1.0.105
   (aucun changement de comportement ; les options inconnues de la configuration restent refusées).
-- Actions GitHub : `checkout` v7, `upload-artifact` v7, `attest-build-provenance` v4.
+- Actions GitHub : `checkout` v7, `upload-artifact` v7, `download-artifact` v8,
+  `attest-build-provenance` v4.
 
 ## [0.1.3] - 2026-11-27
 

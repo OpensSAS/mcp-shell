@@ -17,11 +17,11 @@ Langue du projet : **français** (code commenté, messages, logs, docs, commits)
 |---|---|
 | `main.rs` | CLI (`serve`, `gen-token`, `check`), routeur axum, TLS et rechargement du certificat, arrêt propre |
 | `config.rs` | Chargement TOML (`deny_unknown_fields`) et validation ; `ExecConfig::for_tests()` pour les tests |
-| `auth.rs` | Middleware : filtre IP puis jeton Bearer (empreintes SHA-256, comparaison en temps constant) |
-| `policy.rs` | Liste noire, substitutions, redirections, `&`, découpage en segments, liste blanche |
-| `exec.rs` | Exécution : env vidé, groupe de processus, échéance unique (attente + lecture), sortie plafonnée |
-| `tools.rs` | Outils MCP (rmcp), journal d'audit de chaque appel |
-| `audit.rs` | Journal JSON lines |
+| `auth.rs` | Filtre IP à l'acceptation de la connexion (avant TLS), puis middleware : jeton Bearer (empreintes SHA-256, comparaison en temps constant) |
+| `policy.rs` | Liste noire, caractères ambigus, expansions `$`, redirections, `&`, découpage en segments, liste blanche |
+| `exec.rs` | Exécution : env vidé, capacités ambiantes retirées, groupe de processus, échéance unique (attente + lecture), sortie plafonnée |
+| `tools.rs` | Outils MCP (rmcp) ; ligne d'audit `started` AVANT l'exécution (sinon pas d'exécution), puis résultat |
+| `audit.rs` | Journal JSON lines (écriture vidée sur disque, fichier 0640) |
 
 `packaging/` : configuration d'exemple, unités systemd/OpenRC, sudoers, logrotate. Ils sont
 livrés dans l'archive de release : les garder cohérents avec le code.
@@ -49,6 +49,13 @@ Toujours `--locked` : `Cargo.lock` est versionné et fait foi. Version minimale 
 - **Sécurité d'abord.** Toute modification de `policy.rs` ou `exec.rs` doit être accompagnée de
   tests, y compris de tests de contournement (ce qui doit être refusé). Le découpage de
   `split_segments` doit rester *plus strict* que bash, jamais plus permissif.
+- Sous liste blanche, **aucune expansion du shell** ne doit passer : pas seulement `$(`, tout
+  `$…` (bash exécute une commande depuis `${x:=…}${x@P}` ou `${HOME:x}`). Ce que la regex voit
+  doit être ce que le shell exécute : pas de caractère que l'un et l'autre lisent différemment.
+- Motifs d'exemple : classes explicites (`[0-9]`, `[A-Za-z0-9_.-]`), jamais `\S`/`\w`/`\d`, et
+  un argument libre ne peut pas commencer par `-` (option injectée : `grep -re.`).
+- L'audit se fait avant l'action : ne jamais exécuter une commande dont la ligne `started`
+  n'a pas pu être écrite.
 - Ne jamais élargir la liste blanche d'exemple avec des interpréteurs ou lanceurs génériques
   (`bash`, `sh`, `python`, `xargs`, `find -exec`, `pct exec`, `qm guest exec`…).
 - sudoers : regex ancrées `^…$`, jamais de joker `*` dans les arguments (il accepte les espaces).

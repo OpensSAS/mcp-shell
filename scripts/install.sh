@@ -114,6 +114,15 @@ put() {
 
 same_file() { [ -f "$2" ] && cmp -s "$1" "$2"; }
 
+# check_value OPTION VALEUR CARACTÈRES : la valeur est insérée telle quelle dans
+# config.toml (par sed) ; un guillemet, un `&` ou un `/` y casserait la configuration.
+check_value() {
+    # shellcheck disable=SC2254 # $3 est bien une liste de caractères pour le motif
+    case "$2" in
+        ''|*[!$3]*) die "$1 : valeur invalide '$2' (caractères permis : $3)" ;;
+    esac
+}
+
 json_list() { # json_list a b c -> "a", "b", "c"
     out=
     for x in "$@"; do out="$out${out:+, }\"$x\""; done
@@ -233,6 +242,11 @@ if [ "$FIRST_INSTALL" = 0 ]; then
     ok "la configuration actuelle est valide pour $NEW_VERSION"
 else
     say "    première installation"
+    # Avant toute modification : les valeurs qui iront dans la configuration.
+    check_value --client "$CLIENT" 'A-Za-z0-9._-'
+    check_value --server-name "$SERVER_NAME" 'A-Za-z0-9._-'
+    [ -z "$HOST" ] || check_value --host "$HOST" 'A-Za-z0-9._-'
+    for net in $ALLOW_IPS; do check_value --allow-ip "$net" '0-9A-Fa-f:./'; done
 fi
 
 WAS_ACTIVE=0

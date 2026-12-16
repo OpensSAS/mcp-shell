@@ -22,7 +22,12 @@ jobs:
   release:
     runs-on: ubuntu-latest
     steps:
+      # Le jeton du workflow (contents: write) n'est pas laissé dans .git/config : les
+      # scripts de compilation des dépendances et les tests n'y ont pas accès. Seules les
+      # étapes qui le reçoivent explicitement (GH_TOKEN) peuvent publier.
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Déterminer le tag
         env:
@@ -62,9 +67,13 @@ jobs:
             exit 1
           fi
 
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: x86_64-unknown-linux-musl
+      # rustup est préinstallé sur les runners GitHub : pas d'action tierce dans le
+      # workflow qui signe et publie le binaire.
+      - name: Chaîne Rust stable + cible musl
+        run: |
+          rustup toolchain install stable --profile minimal --target x86_64-unknown-linux-musl
+          rustup default stable
+          rustc --version
       - run: sudo apt-get update && sudo apt-get install -y musl-tools
 
       - run: cargo test --locked --target x86_64-unknown-linux-musl
