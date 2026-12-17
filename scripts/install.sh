@@ -236,7 +236,10 @@ build_config() {
     else sed -n '/^\[exec\]/,$p' "$PKG/config.example.toml"; fi
 }
 
-sudo_supports_regex() { # sudo >= 1.9.10
+# sudo-rs (le sudo par défaut d'Ubuntu depuis la 25.10) refuse les regex dans un sudoers.
+sudo_is_rs() { sudo -V 2>/dev/null | sed -n 1p | grep -q '^sudo-rs'; }
+
+sudo_supports_regex() { # sudo d'origine >= 1.9.10
     v=$(sudo -V 2>/dev/null | sed -n '1s/^Sudo version \([0-9][0-9.]*\).*/\1/p')
     [ -n "$v" ] || return 1
     major=$(echo "$v" | cut -d. -f1); minor=$(echo "$v" | cut -d. -f2); patch=$(echo "$v" | cut -d. -f3)
@@ -477,8 +480,16 @@ elif ! command -v sudo >/dev/null 2>&1 || ! command -v visudo >/dev/null 2>&1; t
     warn "sudo n'a pas pu être installé : commandes root impossibles"
     todo "installer sudo (apt install sudo / apk add sudo), puis relancer ./install.sh"
     WANT=
+elif [ "$PROFILE" = proxmox ] && sudo_is_rs; then
+    warn "le sudo de cette machine est sudo-rs, qui ne gère pas les regex ^…\$ du profil proxmox"
+    if [ -x /usr/bin/sudo.ws ]; then
+        todo "revenir au sudo d'origine (update-alternatives --set sudo /usr/bin/sudo.ws), puis relancer ./install.sh"
+    else
+        todo "installer le sudo d'origine (>= 1.9.10) à la place de sudo-rs, puis relancer ./install.sh"
+    fi
+    WANT=
 elif [ "$PROFILE" = proxmox ] && ! sudo_supports_regex; then
-    warn "sudo $(sudo -V | sed -n '1s/^Sudo version //p') ne gère pas les regex ^…\$ (1.9.10 requis)"
+    warn "$(sudo -V 2>/dev/null | sed -n 1p) : les regex ^…\$ du profil proxmox demandent sudo >= 1.9.10"
     todo "mettre sudo à jour (>= 1.9.10), puis relancer ./install.sh"
     WANT=
 elif ! visudo -cf "$WANT" >/dev/null 2>&1; then

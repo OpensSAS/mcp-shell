@@ -17,6 +17,12 @@ Chaque version publiée correspond à un tag `vX.Y.Z` et à une Release GitHub c
 - `install.sh --uninstall --purge` n'échoue plus quand un processus tourne encore sous le
   compte `mcp-shell` (session laissée par `su`, par exemple) : il est arrêté avant la
   suppression du compte.
+- `install.sh --profile proxmox` sur une machine dont le `sudo` est sudo-rs (le sudo par
+  défaut d'Ubuntu depuis la 25.10) : sudo-rs ne gère pas les regex `^…$` du sudoers de ce
+  profil. Le sudoers n'était déjà pas installé, mais le message conseillait à tort de
+  « mettre sudo à jour ». L'installateur nomme maintenant sudo-rs et indique comment revenir
+  au sudo d'origine (`update-alternatives --set sudo /usr/bin/sudo.ws` sur Ubuntu). Les
+  profils `linux` et `full` ne sont pas concernés.
 
 ### Modifié
 - `scripts/test-install.sh --local` : le scénario d'installation se déroule aussi sous un

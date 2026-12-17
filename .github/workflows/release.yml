@@ -20,7 +20,9 @@ env:
 
 jobs:
   release:
-    runs-on: ubuntu-latest
+    # Image figée, comme le job install-systemd de la CI : le test d'installation sur cette
+    # machine couvre le sudoers à regex du profil proxmox, que sudo-rs (ubuntu-latest) ne gère pas.
+    runs-on: ubuntu-24.04
     steps:
       # Le jeton du workflow (contents: write) n'est pas laissé dans .git/config : les
       # scripts de compilation des dépendances et les tests n'y ont pas accès. Seules les

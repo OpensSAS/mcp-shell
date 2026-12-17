@@ -80,10 +80,14 @@ HAD_SUDO=0
 if command -v sudo >/dev/null 2>&1; then
     [ $REAL = 1 ] || fail "sudo déjà présent : le test ne prouverait rien"
     HAD_SUDO=1
+    # Le sudoers du profil proxmox (regex) fait partie du test : il faut le sudo d'origine.
+    if sudo -V 2>/dev/null | sed -n 1p | grep -q '^sudo-rs'; then
+        fail "le sudo de cette machine est sudo-rs : test à lancer avec le sudo d'origine (Debian, Ubuntu 24.04)"
+    fi
 fi
 [ ! -e /etc/mcp-shell ] || fail "/etc/mcp-shell existe déjà : cette machine n'est pas vierge"
 id mcp-shell >/dev/null 2>&1 && fail "le compte mcp-shell existe déjà : cette machine n'est pas vierge"
-FAKES="/usr/sbin/pct /usr/sbin/qm /usr/bin/pveversion /usr/local/bin/certbot"
+FAKES="/usr/sbin/pct /usr/sbin/qm /usr/bin/pveversion /usr/local/bin/certbot /usr/local/bin/sudo"
 for f in $FAKES /etc/letsencrypt; do
     [ ! -e "$f" ] || fail "$f existe déjà : le test y poserait un faux, cette machine n'est pas vierge"
 done
@@ -442,9 +446,27 @@ id mcp-shell >/dev/null 2>&1 && fail "utilisateur encore présent"
 grep -q '^mcp-shell:' /etc/group && fail "groupe encore présent"
 pass "purge complète"
 
-title "Hôte Proxmox : profil proxmox détecté ; --start sans certificat ne démarre rien"
+title "Hôte Proxmox avec sudo-rs : le sudoers à regex n'est pas installé"
 printf '#!/bin/sh\necho pve-manager/factice\n' > /usr/bin/pveversion
 chmod 0755 /usr/bin/pveversion
+# Faux sudo qui se présente comme sudo-rs (le sudo par défaut d'Ubuntu depuis la 25.10),
+# placé avant le vrai dans le PATH. Le vrai sudo et visudo, installés plus haut, restent là.
+# shellcheck disable=SC2016 # le $1 est celui du faux sudo
+printf '#!/bin/sh\n[ "$1" = -V ] && { echo "sudo-rs 0.2.13"; exit 0; }\nexit 1\n' > /usr/local/bin/sudo
+chmod 0755 /usr/local/bin/sudo
+hash -r   # ce shell a déjà lancé le vrai sudo : il en a retenu le chemin
+[ "$(command -v sudo)" = /usr/local/bin/sudo ] || fail "le faux sudo-rs n'est pas le premier du PATH"
+install /tmp/rs.log --host $HOST --allow-ip 127.0.0.1/32
+[ "$(sed -n 1p $C)" = "# profil mcp-shell : proxmox" ] || fail "profil : $(sed -n 1p $C)"
+[ ! -e $S ] || fail "sudo-rs : un sudoers à regex a été installé"
+grep -q 'sudo-rs, qui ne gère pas les regex' /tmp/rs.log || fail "sudo-rs non signalé"
+grep -q "sudo d'origine.*puis relancer ./install.sh" /tmp/rs.log || fail "sudo-rs : pas de marche à suivre"
+grep -q 'mettre sudo à jour' /tmp/rs.log && fail "sudo-rs : conseil de mise à jour hors sujet"
+rm -f /usr/local/bin/sudo
+hash -r
+pass "sudo-rs reconnu, aucun sudoers installé, marche à suivre affichée"
+
+title "Hôte Proxmox : relance avec le sudo d'origine ; --start sans certificat ne démarre rien"
 install /tmp/pve.log --host $HOST --allow-ip 127.0.0.1/32 --start
 [ "$(sed -n 1p $C)" = "# profil mcp-shell : proxmox" ] || fail "profil : $(sed -n 1p $C)"
 cmp -s packaging/sudoers.mcp-shell $S || fail "sudoers du profil proxmox"
