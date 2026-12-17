@@ -1,0 +1,48 @@
+[exec]
+shell = "/bin/bash"
+workdir = "/"
+default_timeout_secs = 60
+max_timeout_secs = 600
+max_output_bytes = 65536
+allow_redirections = false
+
+# Profil « linux » : lecture seule sur un serveur Linux quelconque (Debian, Alpine…),
+# sans aucune commande root (pas de sudoers).
+# Correspondance COMPLÈTE (ancrage ^...$ ajouté automatiquement), segment par segment.
+#
+# Écrire un motif sûr :
+# - classes de caractères explicites ([0-9], [A-Za-z0-9_.-]) plutôt que \S, \w, \d ou . ;
+# - un argument libre ne doit pas pouvoir commencer par `-` (ce serait une option) ;
+# - pas de chemin relatif : le client choisit le répertoire de travail (workdir).
+allow = [
+  'hostname',
+  'uptime',
+  'uname -a',
+  'cat /etc/os-release',
+  'df -h( /[A-Za-z0-9_./-]*)?',
+  'free -h',
+  'ip -br addr',
+  'ps -eo pid,user,pcpu,pmem,etime,comm --sort=-pcpu',
+  # Debian / Ubuntu
+  'apt list --upgradable',
+  'systemctl --failed --no-pager',
+  'systemctl status [A-Za-z0-9_@][A-Za-z0-9_.@-]* --no-pager',
+  'journalctl -u [A-Za-z0-9_@][A-Za-z0-9_.@-]* -n [0-9]+ --no-pager',
+  # Alpine
+  'apk list --upgradable',
+  'rc-status',
+  # filtres utilisables après un | (ils ne lisent que l'entrée standard)
+  'grep( -[iEv]+)? [A-Za-z0-9_.][A-Za-z0-9_.-]*',
+  'tail -n [0-9]+',
+  'head -n [0-9]+',
+  'wc -l',
+  'sort( -[rnu]+)?',
+]
+
+# Recherche partielle sur la commande entière, prioritaire sur allow.
+# Simple garde-fou contre les erreurs : une liste noire se contourne (`r\m`, `/bin/r?`…).
+deny = [
+  '\brm\b', '\bdd\b', '\bmkfs', '\bshutdown\b', '\breboot\b', '\bpoweroff\b',
+  '\bchmod\b', '\bchown\b', '\bcurl\b', '\bwget\b', '\bnc\b', '\bbash\b', '\bsh\b',
+  '\beval\b', '\bxargs\b', '\bpython', '\bperl\b',
+]

@@ -1,0 +1,8 @@
+# /etc/sudoers.d/mcp-shell — mode 0440 — profil « full » (accès complet)
+# Vérifier avant usage : visudo -cf /etc/sudoers.d/mcp-shell
+#
+# L'utilisateur du service peut lancer n'importe quelle commande en root, sans mot de
+# passe : le jeton mcp-shell vaut un accès root. Va de pair avec allow_all = true
+# (packaging/exec.full.toml). Installé par ./install.sh --profile full ; pour revenir à un
+# accès restreint : ./install.sh --profile linux (ou proxmox).
+mcp-shell ALL=(root) NOPASSWD: ALL

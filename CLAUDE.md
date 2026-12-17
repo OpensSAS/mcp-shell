@@ -26,6 +26,12 @@ Langue du projet : **français** (code commenté, messages, logs, docs, commits)
 `packaging/` : configuration d'exemple, unités systemd/OpenRC, sudoers, logrotate. Ils sont
 livrés dans l'archive de release : les garder cohérents avec le code.
 
+Profils d'installation (`install.sh --profile`) : `proxmox` = `config.example.toml` +
+`sudoers.mcp-shell` ; `linux` = `exec.linux.toml`, sans sudoers ; `full` (accès complet) =
+`exec.full.toml` + `sudoers.full` + `mcp-shell.full.conf`. La configuration générée est
+l'en-tête de `config.example.toml` suivi de la section `[exec]` du profil : `[exec]` doit
+rester la **dernière** section de `config.example.toml`.
+
 `scripts/` : `package.sh` (archive de release), `install.sh` (installé à la racine de l'archive :
 installation, mise à jour, désinstallation ; POSIX sh, dash et busybox), `test-install.sh`
 (test de bout en bout d'`install.sh` dans Docker, Debian 12 et Alpine 3.20).
@@ -67,8 +73,14 @@ Toujours `--locked` : `Cargo.lock` est versionné et fait foi. Version minimale 
 - Toute modification visible va dans `CHANGELOG.md` (section de la prochaine version), en
   signalant ce qu'un administrateur doit reporter sur ses serveurs (config, sudoers).
 - `install.sh` ne doit jamais modifier une configuration ou un sudoers existants, ni démarrer
-  le service à la première installation. Toute modification se teste avec `test-install.sh`
-  sur les deux images.
+  le service à la première installation, sauf demande explicite de l'administrateur :
+  `--profile` sur une installation existante (avec sauvegarde des anciens fichiers) et
+  `--start`. Toute modification se teste avec `test-install.sh` sur les deux images.
+- Le profil `full` est un choix explicite : jamais par défaut, jamais déduit, toujours
+  accompagné de l'avertissement « le jeton vaut un accès root ».
+- C'est un produit, pas un outil pour un serveur précis : ce qu'un administrateur devrait
+  faire à la main (certificat, sudoers, paquets, changement de profil) va dans `install.sh`
+  et se teste, pas dans une recette à copier.
 - Une branche et une PR par changement ; la CI doit être verte.
 
 ## Publier une version

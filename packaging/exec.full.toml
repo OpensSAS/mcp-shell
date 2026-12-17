@@ -1,0 +1,25 @@
+[exec]
+shell = "/bin/bash"
+workdir = "/"
+default_timeout_secs = 60
+max_timeout_secs = 3600
+max_output_bytes = 65536
+
+# Profil « full » : ACCÈS COMPLET. La liste blanche est désactivée et, avec
+# packaging/sudoers.full, l'utilisateur mcp-shell peut tout lancer en root (sudo -n …).
+#
+# Le jeton de ce serveur vaut un accès root à la machine. Ce qui protège encore :
+# le secret du jeton, allowed_ips, le pare-feu et TLS. À réserver à un agent de
+# confiance, qui ne lit pas de contenu extérieur non maîtrisé (pages web, courriels,
+# tickets) : un texte piégé peut lui faire lancer des commandes.
+#
+# Pour une tâche plus longue que max_timeout_secs, lancez-la détachée :
+#   sudo -n systemd-run --unit=ma-tache commande…
+allow_all = true
+allow_redirections = true
+allow = []
+
+# Motifs toujours refusés, même en accès complet (recherche partielle sur la commande
+# entière). Vide par défaut. Simple garde-fou contre les erreurs : une liste noire se
+# contourne. Exemple : deny = ['\bmkfs', '\bshutdown\b']
+deny = []

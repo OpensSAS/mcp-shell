@@ -5,10 +5,13 @@
 #   tar xzf mcp-shell-X.Y.Z-x86_64-linux.tar.gz && cd mcp-shell-X.Y.Z && ./install.sh
 #
 # Première installation : utilisateur, binaire, configuration avec un jeton neuf, sudoers,
-# service. Le service n'est PAS démarré : il reste à fournir le certificat TLS et à relire
-# la configuration (liste affichée à la fin).
+# service, selon un profil (--profile proxmox, linux ou full), et au besoin le certificat
+# (--letsencrypt, --pve-cert). Le service n'est PAS démarré, sauf avec --start : ce qui
+# reste à faire est affiché à la fin.
 # Mise à jour : remplace le binaire et le service, redémarre le service s'il tournait.
-# Ne modifie jamais une configuration ni un sudoers existants.
+# Ne modifie jamais une configuration ni un sudoers existants, sauf changement de profil
+# demandé par --profile : l'ancienne configuration et l'ancien sudoers sont alors
+# sauvegardés dans /etc/mcp-shell.
 #
 # POSIX sh : fonctionne avec dash (Debian/Proxmox) et ash/busybox (Alpine).
 set -eu
@@ -30,6 +33,10 @@ UNIT=/etc/systemd/system/mcp-shell.service
 INITD=/etc/init.d/mcp-shell
 LOGROTATE=/etc/logrotate.d/mcp-shell
 PVE_CERT_CRON=/etc/cron.daily/mcp-shell-cert
+DROPIN_DIR=/etc/systemd/system/mcp-shell.service.d
+DROPIN=$DROPIN_DIR/10-profil.conf
+LE_HOOK=/etc/letsencrypt/renewal-hooks/deploy/mcp-shell
+LE_CRON=/etc/periodic/daily/mcp-shell-certbot
 
 # --- Options ------------------------------------------------------------------------------
 
@@ -41,27 +48,44 @@ CLIENT=paperclip
 SERVER_NAME=$(hostname 2>/dev/null || echo serveur)
 HOST=
 ALLOW_IPS=
+PROFILE=
+LE_EMAIL=
 PVE_CERT=0
 RESTART=1
+START=0
 
 usage() {
     cat <<'EOF'
 Usage : ./install.sh [options]
 
   --dry-run             affiche ce qui serait fait, sans rien modifier
+  --profile PROFIL      ce que l'agent pourra faire :
+                          proxmox  lecture seule d'un hôte Proxmox (pct, qm, zfs… via sudo)
+                          linux    lecture seule d'un serveur Linux, aucune commande root
+                          full     ACCÈS COMPLET : toute commande, root compris (sudo)
+                        Par défaut : proxmox sur un hôte Proxmox, sinon linux.
+                        Sur une installation existante : change de profil (section [exec]
+                        et sudoers remplacés, anciens fichiers sauvegardés).
   --client NOM          nom du client pour le premier jeton (défaut : paperclip)
   --server-name NOM     nom annoncé à l'agent (défaut : nom de la machine)
-  --host NOM            nom DNS utilisé par le client (allowed_hosts), ex. mcp-pve.exemple.fr
+  --host NOM            nom DNS utilisé par le client (allowed_hosts), ex. mcp.exemple.fr
   --allow-ip CIDR       réseau autorisé à se connecter (répétable), ex. 203.0.113.10/32
+  --letsencrypt EMAIL   certificat Let's Encrypt pour --host : obtenu, renouvelé et recopié
+                        automatiquement (certbot ; port 80 joignable depuis Internet)
   --pve-cert            Proxmox : copie quotidienne du certificat ACME de pveproxy
+  --start               démarre le service à la fin, si plus rien ne l'empêche
   --init TYPE           auto (défaut), systemd, openrc ou none
   --no-restart          mise à jour : ne pas redémarrer le service
   --uninstall           retire binaire, service, sudoers (garde configuration et journaux)
   --purge               avec --uninstall : retire aussi configuration, journaux, utilisateur
   -h, --help            cette aide
 
---client, --server-name, --host et --allow-ip ne servent qu'à la première installation
-(une configuration existante n'est jamais modifiée).
+--client, --server-name et --allow-ip ne servent qu'à la première installation : hors
+changement de profil, une configuration existante n'est jamais modifiée.
+
+Exemple, serveur Debian avec accès complet, prêt à l'emploi :
+  ./install.sh --profile full --host mcp.exemple.fr --allow-ip 203.0.113.10/32 \
+      --letsencrypt admin@exemple.fr --start
 EOF
 }
 
@@ -72,6 +96,9 @@ while [ $# -gt 0 ]; do
         --purge) PURGE=1 ;;
         --pve-cert) PVE_CERT=1 ;;
         --no-restart) RESTART=0 ;;
+        --start) START=1 ;;
+        --profile) PROFILE=${2:?--profile attend proxmox, linux ou full}; shift ;;
+        --letsencrypt) LE_EMAIL=${2:?--letsencrypt attend une adresse électronique}; shift ;;
         --client) CLIENT=${2:?--client attend un nom}; shift ;;
         --server-name) SERVER_NAME=${2:?--server-name attend un nom}; shift ;;
         --host) HOST=${2:?--host attend un nom}; shift ;;
@@ -123,6 +150,25 @@ check_value() {
     esac
 }
 
+# pkg_install PAQUET : installe un paquet de la distribution (apt ou apk).
+APT_UPDATED=0
+pkg_install() {
+    if [ "$DRY_RUN" = 1 ]; then
+        printf '    [simulation] installation du paquet %s\n' "$1"
+    elif command -v apt-get >/dev/null 2>&1; then
+        if [ "$APT_UPDATED" = 0 ]; then
+            apt-get update -q >/dev/null 2>&1 || true
+            APT_UPDATED=1
+        fi
+        DEBIAN_FRONTEND=noninteractive apt-get install -y -q "$1" >/dev/null 2>"$WORK/pkg.err" \
+            || { cat "$WORK/pkg.err" >&2; return 1; }
+    elif command -v apk >/dev/null 2>&1; then
+        apk add -q "$1" >/dev/null 2>"$WORK/pkg.err" || { cat "$WORK/pkg.err" >&2; return 1; }
+    else
+        return 1
+    fi
+}
+
 json_list() { # json_list a b c -> "a", "b", "c"
     out=
     for x in "$@"; do out="$out${out:+, }\"$x\""; done
@@ -148,6 +194,16 @@ service_active() {
     esac
 }
 
+service_start() {
+    case "$INIT" in
+        systemd) systemd_running && systemctl start mcp-shell || return 1 ;;
+        openrc) rc-service mcp-shell start >/dev/null 2>&1 || return 1 ;;
+        *) return 1 ;;
+    esac
+    sleep 2
+    service_active
+}
+
 service_stop() {
     case "$INIT" in
         systemd)
@@ -160,7 +216,24 @@ service_stop() {
 
 # Valeur d'une clé simple de config.toml : toml_get cert -> /etc/mcp-shell/fullchain.pem
 toml_get() {
+    [ -f "$CONFIG" ] || return 0
     sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*\"\([^\"]*\)\".*/\1/p" "$CONFIG" | head -n 1
+}
+
+# build_config SOURCE : la configuration SOURCE (l'exemple, ou la configuration en place)
+# où la section [exec] est celle du profil ; le profil est noté sur la première ligne.
+build_config() {
+    printf '# profil mcp-shell : %s\n' "$PROFILE"
+    awk '
+        /^# profil mcp-shell : / { next }
+        /^\[/ { skip = ($0 ~ /^\[exec\]/) }
+        skip { next }
+        /^[[:space:]]*$/ { blank = blank "\n"; next }
+        { printf "%s%s\n", blank, $0; blank = "" }
+    ' "$1"
+    printf '\n'
+    if [ -n "$EXEC_SRC" ]; then cat "$EXEC_SRC"
+    else sed -n '/^\[exec\]/,$p' "$PKG/config.example.toml"; fi
 }
 
 sudo_supports_regex() { # sudo >= 1.9.10
@@ -181,6 +254,13 @@ if [ "$(id -u)" != 0 ]; then
 fi
 detect_init
 case "$INIT" in systemd|openrc|none) ;; *) die "--init : systemd, openrc, none ou auto" ;; esac
+case "$PROFILE" in ''|auto|proxmox|linux|full) ;; *) die "--profile : proxmox, linux ou full" ;; esac
+if [ -n "$LE_EMAIL" ]; then
+    [ "$PVE_CERT" = 0 ] || die "--letsencrypt et --pve-cert : choisir l'un ou l'autre"
+    [ -n "$HOST" ] || die "--letsencrypt demande --host (le nom DNS du certificat)"
+    check_value --letsencrypt "$LE_EMAIL" 'A-Za-z0-9._%+@-'
+    check_value --host "$HOST" 'A-Za-z0-9._-'
+fi
 [ "$DRY_RUN" = 1 ] && say "Mode simulation : rien ne sera modifié."
 
 # --- Désinstallation ----------------------------------------------------------------------
@@ -189,9 +269,11 @@ if [ "$ACTION" = uninstall ]; then
     step "Arrêt du service ($INIT)"
     service_stop
     step "Suppression des fichiers installés"
-    for f in "$BIN" "$UNIT" "$INITD" "$SUDOERS" "$LOGROTATE" "$PVE_CERT_CRON"; do
+    for f in "$BIN" "$UNIT" "$DROPIN" "$INITD" "$SUDOERS" "$LOGROTATE" "$PVE_CERT_CRON" \
+        "$LE_HOOK" "$LE_CRON"; do
         if [ -e "$f" ]; then run rm -f "$f"; ok "$f supprimé"; fi
     done
+    [ -d "$DROPIN_DIR" ] && { run rmdir "$DROPIN_DIR" 2>/dev/null || true; }
     [ "$INIT" = systemd ] && systemd_running && run systemctl daemon-reload
     if [ "$PURGE" = 1 ]; then
         step "Purge : configuration, journaux, utilisateur"
@@ -210,6 +292,7 @@ if [ "$ACTION" = uninstall ]; then
     else
         say ""
         say "Conservés : $ETC (configuration, jetons), $LOG_DIR (audit), utilisateur $USER_NAME."
+        say "Les paquets installés (sudo, bash, certbot) et le certificat Let's Encrypt restent en place."
         say "Pour tout retirer : ./install.sh --uninstall --purge"
     fi
     say ""
@@ -231,6 +314,7 @@ ok "$NEW_VERSION"
 
 FIRST_INSTALL=1
 [ -f "$CONFIG" ] && FIRST_INSTALL=0
+SWITCH=0   # changement de profil sur une installation existante
 if [ "$FIRST_INSTALL" = 0 ]; then
     OLD_VERSION=$("$BIN" --version 2>/dev/null || echo "aucune")
     say "    mise à jour : $OLD_VERSION -> $NEW_VERSION ($CONFIG existant, non modifié)"
@@ -240,14 +324,41 @@ if [ "$FIRST_INSTALL" = 0 ]; then
         die "$NEW_VERSION refuse la configuration actuelle : rien n'a été modifié (voir CHANGELOG.md)"
     }
     ok "la configuration actuelle est valide pour $NEW_VERSION"
+    # Le profil est noté en tête de la configuration. Sans cette ligne (installation
+    # antérieure aux profils), c'était le profil proxmox.
+    CUR_PROFILE=$(sed -n '1,5s/^# profil mcp-shell : \([a-z]*\)$/\1/p' "$CONFIG" | head -n 1)
+    case "$CUR_PROFILE" in proxmox|linux|full) ;; *) CUR_PROFILE=proxmox ;; esac
+    case "$PROFILE" in
+        ''|auto|"$CUR_PROFILE") PROFILE=$CUR_PROFILE; say "    profil : $PROFILE" ;;
+        *) SWITCH=1; say "    changement de profil demandé : $CUR_PROFILE -> $PROFILE" ;;
+    esac
 else
-    say "    première installation"
+    case "$PROFILE" in ''|auto)
+        if command -v pveversion >/dev/null 2>&1; then PROFILE=proxmox; else PROFILE=linux; fi ;;
+    esac
+    say "    première installation, profil : $PROFILE"
     # Avant toute modification : les valeurs qui iront dans la configuration.
     check_value --client "$CLIENT" 'A-Za-z0-9._-'
     check_value --server-name "$SERVER_NAME" 'A-Za-z0-9._-'
     [ -z "$HOST" ] || check_value --host "$HOST" 'A-Za-z0-9._-'
     for net in $ALLOW_IPS; do check_value --allow-ip "$net" '0-9A-Fa-f:./'; done
 fi
+
+# Fichiers du profil : section [exec] de la configuration (vide : celle de l'exemple) et
+# sudoers (vide : aucune commande root).
+case "$PROFILE" in
+    proxmox) EXEC_SRC= ; SUDOERS_SRC=$PKG/sudoers.mcp-shell ;;
+    linux)   EXEC_SRC=$PKG/exec.linux.toml ; SUDOERS_SRC= ;;
+    full)    EXEC_SRC=$PKG/exec.full.toml ; SUDOERS_SRC=$PKG/sudoers.full ;;
+esac
+for f in $EXEC_SRC $SUDOERS_SRC; do
+    [ -f "$f" ] || die "fichier du profil $PROFILE introuvable : $f"
+done
+if [ "$PROFILE" = full ] && { [ "$FIRST_INSTALL" = 1 ] || [ "$SWITCH" = 1 ]; }; then
+    warn "profil full : le jeton de ce serveur vaudra un accès ROOT à la machine"
+    warn "(toute commande acceptée, sudo sans restriction). Voir README, « Modèle de sécurité »."
+fi
+STAMP=$(date +%Y%m%d-%H%M%S)   # suffixe des sauvegardes
 
 WAS_ACTIVE=0
 service_active && WAS_ACTIVE=1
@@ -289,13 +400,29 @@ fi
 
 step "Configuration $CONFIG"
 TOKEN=
-if [ "$FIRST_INSTALL" = 0 ]; then
+CFG_CHANGED=0
+if [ "$FIRST_INSTALL" = 0 ] && [ "$SWITCH" = 0 ]; then
     ok "existante, non modifiée"
+elif [ "$FIRST_INSTALL" = 0 ]; then
+    # Changement de profil : seule la section [exec] est remplacée ; jetons, TLS et
+    # réglages réseau sont repris tels quels.
+    build_config "$CONFIG" > "$WORK/config.toml"
+    [ "$(grep -c '^\[exec\]' "$WORK/config.toml")" = 1 ] \
+        || die "section [exec] introuvable ou en double : rien n'a été modifié"
+    "$NEW_BIN" check -c "$WORK/config.toml" >/dev/null 2>"$WORK/check.err" || {
+        cat "$WORK/check.err" >&2
+        die "la configuration du profil $PROFILE est invalide : rien n'a été modifié"
+    }
+    run cp -p "$CONFIG" "$ETC/config.toml.avant-$STAMP"
+    put "$WORK/config.toml" "$CONFIG" 0640 root "$USER_NAME"
+    CFG_CHANGED=1
+    ok "section [exec] remplacée par celle du profil $PROFILE (jetons, TLS, réseau inchangés)"
+    ok "ancienne configuration : $ETC/config.toml.avant-$STAMP"
 else
     TOKEN=$(od -An -tx1 -N32 /dev/urandom | tr -d ' \n')
     [ ${#TOKEN} -eq 64 ] || die "génération du jeton impossible"
     HASH=$(printf '%s' "$TOKEN" | sha256sum | cut -d' ' -f1)
-    cp "$PKG/config.example.toml" "$WORK/config.toml"
+    build_config "$PKG/config.example.toml" > "$WORK/config.toml"
     sed -i \
         -e "s/^server_name = \"[^\"]*\"/server_name = \"$SERVER_NAME\"/" \
         -e "s/^name = \"paperclip\"/name = \"$CLIENT\"/" \
@@ -314,27 +441,67 @@ else
         die "la configuration générée est invalide (option --host ou --allow-ip incorrecte ?)"
     }
     put "$WORK/config.toml" "$CONFIG" 0640 root "$USER_NAME"
-    ok "créée à partir de l'exemple, avec un jeton neuf pour le client '$CLIENT'"
+    ok "créée (profil $PROFILE), avec un jeton neuf pour le client '$CLIENT'"
+fi
+if [ -f "$WORK/config.toml" ]; then
+    # Le shell des commandes (bash par défaut) n'est pas toujours installé (Alpine).
+    SHELL_PATH=$(sed -n 's/^shell = "\([^"]*\)".*/\1/p' "$WORK/config.toml" | head -n 1)
+    if [ "$SHELL_PATH" = /bin/bash ] && [ ! -x /bin/bash ]; then
+        if pkg_install bash; then ok "bash installé (shell des commandes)"
+        else warn "bash n'a pas pu être installé"; fi
+    fi
 fi
 
 step "sudoers $SUDOERS"
-if ! command -v sudo >/dev/null 2>&1 || ! command -v visudo >/dev/null 2>&1; then
-    warn "sudo n'est pas installé : commandes root impossibles"
+# WANT : le sudoers à installer ; vide si le profil n'en a pas ou s'il est inutilisable ici.
+WANT=$SUDOERS_SRC
+if [ -n "$WANT" ] && ! command -v visudo >/dev/null 2>&1; then
+    if pkg_install sudo; then ok "sudo installé"; fi
+fi
+if [ -z "$WANT" ]; then
+    :
+elif [ "$DRY_RUN" = 1 ] && ! command -v visudo >/dev/null 2>&1; then
+    say "    [simulation] installation de $SUDOERS (profil $PROFILE)"
+    WANT=
+elif ! command -v sudo >/dev/null 2>&1 || ! command -v visudo >/dev/null 2>&1; then
+    warn "sudo n'a pas pu être installé : commandes root impossibles"
     todo "installer sudo (apt install sudo / apk add sudo), puis relancer ./install.sh"
-elif ! sudo_supports_regex; then
+    WANT=
+elif [ "$PROFILE" = proxmox ] && ! sudo_supports_regex; then
     warn "sudo $(sudo -V | sed -n '1s/^Sudo version //p') ne gère pas les regex ^…\$ (1.9.10 requis)"
     todo "mettre sudo à jour (>= 1.9.10), puis relancer ./install.sh"
-elif ! visudo -cf "$PKG/sudoers.mcp-shell" >/dev/null 2>&1; then
-    die "packaging/sudoers.mcp-shell invalide selon visudo : rien n'a été installé pour sudo"
-elif [ ! -f "$SUDOERS" ]; then
-    put "$PKG/sudoers.mcp-shell" "$SUDOERS" 0440 root root
-    ok "installé (validé par visudo)"
-elif same_file "$PKG/sudoers.mcp-shell" "$SUDOERS"; then
-    ok "identique à celui de l'archive"
+    WANT=
+elif ! visudo -cf "$WANT" >/dev/null 2>&1; then
+    die "$WANT invalide selon visudo : rien n'a été installé pour sudo"
+fi
+if [ ! -f "$SUDOERS" ]; then
+    if [ -n "$WANT" ]; then
+        put "$WANT" "$SUDOERS" 0440 root root
+        ok "installé (profil $PROFILE, validé par visudo)"
+    elif [ -z "$SUDOERS_SRC" ]; then
+        ok "profil $PROFILE : aucune commande root, pas de sudoers"
+    fi
+elif [ -n "$WANT" ] && same_file "$WANT" "$SUDOERS"; then
+    ok "identique à celui de l'archive (profil $PROFILE)"
+elif [ "$SWITCH" = 1 ]; then
+    # Changement de profil : l'ancien sudoers ne doit pas survivre au profil qu'il servait.
+    run install -m 0440 -o root -g root "$SUDOERS" "$ETC/sudoers.avant-$STAMP"
+    if [ -n "$WANT" ]; then
+        put "$WANT" "$SUDOERS" 0440 root root
+        ok "remplacé par celui du profil $PROFILE (validé par visudo)"
+    else
+        run rm -f "$SUDOERS"
+        ok "retiré (profil $PROFILE)"
+    fi
+    ok "ancien sudoers : $ETC/sudoers.avant-$STAMP"
+elif [ -z "$SUDOERS_SRC" ]; then
+    ok "existant, NON modifié (le profil $PROFILE n'en demande pas)"
+elif [ -n "$WANT" ]; then
+    ok "existant, NON modifié ; différences avec celui de l'archive (profil $PROFILE) :"
+    diff -u "$SUDOERS" "$WANT" | sed 's/^/      /' || true
+    todo "comparer $SUDOERS avec packaging/$(basename "$WANT") (diff ci-dessus), puis visudo -cf $SUDOERS"
 else
-    ok "existant, NON modifié ; différences avec celui de l'archive :"
-    diff -u "$SUDOERS" "$PKG/sudoers.mcp-shell" | sed 's/^/      /' || true
-    todo "comparer $SUDOERS avec packaging/sudoers.mcp-shell (diff ci-dessus), puis visudo -cf $SUDOERS"
+    ok "existant, NON modifié"
 fi
 
 step "Service ($INIT)"
@@ -343,6 +510,21 @@ case "$INIT" in
     systemd)
         if same_file "$PKG/mcp-shell.service" "$UNIT"; then ok "$UNIT déjà à jour"
         else put "$PKG/mcp-shell.service" "$UNIT" 0644 root root; SVC_CHANGED=1; ok "$UNIT installé"; fi
+        # Profil full : lève le cloisonnement de /home, /root et /tmp, que les commandes
+        # lancées par sudo hériteraient du service.
+        if [ "$PROFILE" = full ]; then
+            if same_file "$PKG/mcp-shell.full.conf" "$DROPIN"; then ok "$DROPIN déjà à jour"
+            else
+                run install -d -m 0755 "$DROPIN_DIR"
+                put "$PKG/mcp-shell.full.conf" "$DROPIN" 0644 root root
+                SVC_CHANGED=1
+                ok "$DROPIN installé (profil full)"
+            fi
+        elif [ -f "$DROPIN" ]; then
+            run rm -f "$DROPIN"
+            SVC_CHANGED=1
+            ok "$DROPIN retiré (profil $PROFILE)"
+        fi
         if systemd_running; then
             run systemctl daemon-reload
             run systemctl enable mcp-shell >/dev/null 2>&1
@@ -388,12 +570,70 @@ EOF
     ok "certificat copié ; copie quotidienne via $PVE_CERT_CRON"
 fi
 
+if [ -n "$LE_EMAIL" ]; then
+    step "Certificat Let's Encrypt ($HOST)"
+    if ! command -v certbot >/dev/null 2>&1; then
+        pkg_install certbot || die "certbot n'a pas pu être installé : l'installer, puis relancer"
+        ok "certbot installé"
+    fi
+    LIVE=/etc/letsencrypt/live/$HOST
+    CERT_DST=$(toml_get cert); CERT_DST=${CERT_DST:-$ETC/fullchain.pem}
+    KEY_DST=$(toml_get key); KEY_DST=${KEY_DST:-$ETC/privkey.pem}
+    check_value "[tls].cert" "$CERT_DST" 'A-Za-z0-9._/-'
+    check_value "[tls].key" "$KEY_DST" 'A-Za-z0-9._/-'
+    # Lancé par certbot après chaque renouvellement réussi : copie le certificat là où
+    # mcp-shell le lit ; mcp-shell le recharge à chaud (reload_interval_secs).
+    cat > "$WORK/le-hook" <<HOOK
+#!/bin/sh
+# Installé par mcp-shell/install.sh : copie le certificat Let's Encrypt pour mcp-shell.
+[ "\${RENEWED_LINEAGE:-}" = "$LIVE" ] || exit 0
+install -m 0640 -g $USER_NAME "$LIVE/fullchain.pem" "$CERT_DST"
+install -m 0640 -g $USER_NAME "$LIVE/privkey.pem" "$KEY_DST"
+HOOK
+    run install -d -m 0755 "$(dirname "$LE_HOOK")"
+    put "$WORK/le-hook" "$LE_HOOK" 0755 root root
+    if [ "$DRY_RUN" = 1 ]; then
+        say "    [simulation] certbot certonly --standalone -m $LE_EMAIL -d $HOST, copie vers $CERT_DST"
+    else
+        if [ -f "$LIVE/fullchain.pem" ]; then
+            ok "certificat déjà présent dans $LIVE"
+        elif certbot certonly --standalone --non-interactive --agree-tos \
+                -m "$LE_EMAIL" -d "$HOST"; then
+            ok "certificat obtenu"
+        else
+            warn "certbot n'a pas obtenu le certificat (message ci-dessus)"
+            todo "certificat : $HOST doit pointer vers cette machine, et le port 80 être libre et joignable depuis Internet. Si un serveur web occupe le port 80, obtenir le certificat avec lui (certbot --nginx -d $HOST, ou --webroot). Puis relancer : ./install.sh --host $HOST --letsencrypt $LE_EMAIL"
+        fi
+        if [ -f "$LIVE/fullchain.pem" ]; then
+            if RENEWED_LINEAGE="$LIVE" "$LE_HOOK"; then
+                ok "certificat copié ($CERT_DST) ; recopié à chaque renouvellement par $LE_HOOK"
+            else
+                warn "copie du certificat impossible"
+                todo "copier le certificat : RENEWED_LINEAGE=$LIVE $LE_HOOK"
+            fi
+        fi
+    fi
+    # Debian : le paquet certbot fournit son renouvellement périodique (timer systemd, cron).
+    # Alpine : rien de tel, d'où cette tâche quotidienne.
+    if [ -d "$(dirname "$LE_CRON")" ] && ! systemd_running; then
+        printf '#!/bin/sh\n# Installé par mcp-shell/install.sh : renouvellement Let'"'"'s Encrypt.\nexec certbot renew --quiet\n' > "$WORK/le-cron"
+        put "$WORK/le-cron" "$LE_CRON" 0755 root root
+        ok "renouvellement quotidien : $LE_CRON"
+        todo "vérifier que crond tourne : rc-update add crond default && rc-service crond start"
+    fi
+    if [ -f "$CONFIG" ] && ! grep -q "^allowed_hosts = .*\"$HOST\"" "$CONFIG"; then
+        todo "allowed_hosts : ajouter \"$HOST\" dans $CONFIG (nom utilisé par le client)"
+    fi
+    todo "pare-feu : garder le port 80 joignable depuis Internet (renouvellement du certificat)"
+fi
+
 # --- Démarrage / redémarrage --------------------------------------------------------------
 
 if [ "$FIRST_INSTALL" = 0 ]; then
-    if [ "$WAS_ACTIVE" = 1 ] && [ "$BIN_CHANGED" = 0 ] && [ "$SVC_CHANGED" = 0 ]; then
+    if [ "$WAS_ACTIVE" = 1 ] && [ "$BIN_CHANGED" = 0 ] && [ "$SVC_CHANGED" = 0 ] \
+        && [ "$CFG_CHANGED" = 0 ]; then
         say ""
-        say "    binaire et service inchangés : pas de redémarrage"
+        say "    binaire, service et configuration inchangés : pas de redémarrage"
     elif [ "$WAS_ACTIVE" = 1 ] && [ "$RESTART" = 1 ]; then
         step "Redémarrage du service"
         case "$INIT" in
@@ -402,41 +642,83 @@ if [ "$FIRST_INSTALL" = 0 ]; then
         esac
         ok "redémarré"
     elif [ "$WAS_ACTIVE" = 1 ]; then
-        todo "redémarrer le service pour utiliser $NEW_VERSION"
+        todo "redémarrer le service pour appliquer les changements"
     fi
 fi
 
 # --- Ce qui reste à faire -----------------------------------------------------------------
 
+READY=1   # plus rien n'empêche de démarrer le service ?
 if [ -f "$CONFIG" ] && [ "$DRY_RUN" = 0 ]; then
     CERT=$(toml_get cert)
     SHELL_PATH=$(toml_get shell)
     if grep -q '^\[tls\]' "$CONFIG"; then
         if [ ! -f "$CERT" ]; then
-            todo "certificat TLS absent ($CERT) : Let's Encrypt au nom du client, ou --pve-cert sur Proxmox, ou reverse proxy local (README §3)"
+            READY=0
+            [ -n "$LE_EMAIL" ] || todo "certificat TLS absent ($CERT) : relancer avec --host NOM --letsencrypt EMAIL (ou --pve-cert sur Proxmox), ou reverse proxy local (README §3)"
         elif ! su -s /bin/sh "$USER_NAME" -c "test -r '$CERT'" 2>/dev/null; then
+            READY=0
             todo "$CERT illisible par l'utilisateur $USER_NAME (groupe $USER_NAME, mode 0640)"
         fi
     fi
-    grep -q 'exemple\.fr' "$CONFIG" && todo "allowed_hosts : remplacer mcp-pve.exemple.fr par le nom réel (ou relancer avec --host sur une nouvelle installation)"
-    grep -q '"203\.0\.113\.10/32"' "$CONFIG" && todo "allowed_ips : remplacer 203.0.113.10/32 (adresse d'exemple) par l'IP du client"
-    [ -n "$SHELL_PATH" ] && [ ! -x "$SHELL_PATH" ] && todo "shell $SHELL_PATH absent (apt install bash / apk add bash) ou changer [exec].shell"
+    if grep -q '^allowed_hosts = .*exemple\.fr' "$CONFIG"; then
+        READY=0
+        todo "allowed_hosts : remplacer mcp-pve.exemple.fr par le nom réel dans $CONFIG"
+    fi
+    if grep -q '"203\.0\.113\.10/32"' "$CONFIG"; then
+        READY=0
+        todo "allowed_ips : remplacer 203.0.113.10/32 (adresse d'exemple) par l'IP du client dans $CONFIG"
+    fi
+    if [ -n "$SHELL_PATH" ] && [ ! -x "$SHELL_PATH" ]; then
+        READY=0
+        todo "shell $SHELL_PATH absent (apt install bash / apk add bash) ou changer [exec].shell"
+    fi
 fi
-if [ "$FIRST_INSTALL" = 1 ]; then
-    todo "relire [exec].allow et deny dans $CONFIG, et $SUDOERS en cohérence (README §5)"
-    todo "tester : $BIN check -c $CONFIG --command 'uptime'"
+if [ "$FIRST_INSTALL" = 1 ] || [ "$SWITCH" = 1 ]; then
+    if [ "$PROFILE" = full ]; then
+        todo "profil full : le jeton vaut un accès root. Limiter allowed_ips dans $CONFIG et le pare-feu à l'adresse du client"
+    else
+        todo "relire [exec].allow et deny dans $CONFIG${SUDOERS_SRC:+, et $SUDOERS en cohérence} (README §5)"
+    fi
+fi
+[ "$FIRST_INSTALL" = 1 ] && todo "tester : $BIN check -c $CONFIG --command 'uptime'"
+
+STARTED=0
+if [ "$WAS_ACTIVE" = 0 ] && [ "$INIT" != none ]; then
     case "$INIT" in
-        systemd) todo "démarrer : systemctl start mcp-shell && journalctl -u mcp-shell -n 20" ;;
-        openrc) todo "démarrer : rc-service mcp-shell start && tail $LOG_DIR/service.log" ;;
+        systemd) HOW="systemctl start mcp-shell && journalctl -u mcp-shell -n 20" ;;
+        openrc) HOW="rc-service mcp-shell start && tail $LOG_DIR/service.log" ;;
     esac
+    if [ "$START" = 1 ] && [ "$DRY_RUN" = 1 ]; then
+        say ""
+        say "    [simulation] démarrage du service si plus rien ne l'empêche"
+    elif [ "$START" = 1 ] && [ "$READY" = 1 ]; then
+        step "Démarrage du service"
+        if service_start; then
+            STARTED=1
+            ok "démarré"
+        else
+            warn "le service n'a pas démarré"
+            todo "démarrer : $HOW"
+        fi
+    elif [ "$START" = 1 ]; then
+        warn "--start : service NON démarré, voir « Reste à faire »"
+        todo "puis démarrer : $HOW (ou relancer ./install.sh --start)"
+    elif [ "$FIRST_INSTALL" = 1 ]; then
+        todo "démarrer : $HOW (ou relancer ./install.sh --start)"
+    fi
 fi
 
 say ""
 say "==========================================================================="
 if [ "$DRY_RUN" = 1 ]; then
     say "Simulation terminée : rien n'a été modifié."
+elif [ "$STARTED" = 1 ]; then
+    say "$NEW_VERSION installé, profil $PROFILE. Le service est démarré."
 elif [ "$FIRST_INSTALL" = 1 ]; then
-    say "$NEW_VERSION installé. Le service n'est PAS démarré."
+    say "$NEW_VERSION installé, profil $PROFILE. Le service n'est PAS démarré."
+elif [ "$SWITCH" = 1 ]; then
+    say "$NEW_VERSION : profil $PROFILE appliqué."
 else
     say "$NEW_VERSION installé (mise à jour)."
 fi
