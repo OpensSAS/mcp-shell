@@ -263,7 +263,9 @@ Pour un agent qui doit administrer la machine, pas seulement l'observer : `./ins
 
 - `packaging/exec.full.toml` : `allow_all = true` (plus de liste blanche), redirections autorisées, timeout maximal d'une heure ;
 - `packaging/sudoers.full` : `mcp-shell ALL=(root) NOPASSWD: ALL`, l'agent préfixe par `sudo -n` ce qui demande root ;
-- sous systemd, `packaging/mcp-shell.full.conf` : les commandes voient le vrai `/tmp` et peuvent écrire dans `/home` et `/root`.
+- sous systemd, `packaging/mcp-shell.full.conf` : les commandes agissent sur la machine elle-même, pas sur une vue cloisonnée du service. Elles voient le vrai `/tmp`, peuvent écrire dans `/home` et `/root`, et partagent l'espace de montage de l'hôte : un volume monté par une commande (`pct create`, `zfs create`, `mount`…) est bien monté sur la machine.
+
+Un serveur dont l'accès a été ouvert à la main (`allow_all = true` et sudoers élargi, sans `--profile full`) n'a pas ce complément : ses commandes restent dans l'espace de montage privé du service. Symptôme typique sur Proxmox : un conteneur créé par l'agent refuse de démarrer, son disque n'étant pas monté côté hôte. Remède : `./install.sh --profile full`.
 
 Le jeton vaut alors un accès root. Ce qui protège encore la machine : le secret du jeton, `allowed_ips`, le pare-feu et TLS ; limitez `allowed_ips` à l'adresse du client. Réservez ce profil à un agent qui ne lit pas de contenu extérieur non maîtrisé (« Modèle de sécurité et limites »), et envoyez le journal du service hors de la machine : un agent root peut effacer `audit.jsonl`. La liste `deny` reste disponible comme garde-fou contre les erreurs (`deny = ['\bmkfs', '\bshutdown\b']`), pas comme barrière.
 
@@ -377,6 +379,8 @@ scripts/test-install.sh alpine:3.20 dist/mcp-shell-*-x86_64-linux.tar.gz
 ```
 
 Docker requis. Dans un conteneur jetable : simulation, installation (profil détecté), certificat Let's Encrypt et renouvellement (faux `certbot`), changements de profil (`linux` → `proxmox` → `full` → `linux`), serveur démarré et appels MCP réels (dont une commande via `sudo` contre de faux `pct`/`qm`), relance sans écrasement, désinstallation, purge.
+
+`scripts/test-install.sh --local dist/mcp-shell-*-x86_64-linux.tar.gz` déroule le même scénario **sur la machine elle-même**, en root, avec le service démarré par un vrai systemd : c'est le seul mode qui vérifie le cloisonnement de l'unité, et que le profil `full` agit bien dans l'espace de montage de l'hôte. Il installe puis purge réellement mcp-shell et pose de faux `pct`, `qm`, `pveversion` et `certbot` : à réserver à une machine jetable (c'est ce que fait la CI).
 
 ### Binaire de release en local
 

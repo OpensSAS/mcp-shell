@@ -281,6 +281,16 @@ if [ "$ACTION" = uninstall ]; then
             if [ -e "$d" ]; then run rm -rf "$d"; ok "$d supprimé"; fi
         done
         if id "$USER_NAME" >/dev/null 2>&1; then
+            # Un processus encore sous ce compte (session ouverte par su, par exemple)
+            # empêcherait de le supprimer.
+            if [ "$DRY_RUN" = 0 ] && command -v pkill >/dev/null 2>&1; then
+                pkill -u "$USER_NAME" 2>/dev/null || true
+                n=0
+                while pgrep -u "$USER_NAME" >/dev/null 2>&1 && [ "$n" -lt 10 ]; do
+                    sleep 1; n=$((n + 1))
+                done
+                pkill -KILL -u "$USER_NAME" 2>/dev/null || true
+            fi
             if command -v userdel >/dev/null 2>&1; then run userdel "$USER_NAME"
             else run deluser "$USER_NAME"; fi
             grep -q "^$USER_NAME:" /etc/group 2>/dev/null && {

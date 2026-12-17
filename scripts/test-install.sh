@@ -1,19 +1,29 @@
 #!/bin/sh
 # INIT_OPT est volontairement découpé en mots (vide ou "--init systemd").
 # shellcheck disable=SC2086
-# Test de bout en bout de install.sh dans un conteneur jetable.
+# Test de bout en bout de install.sh.
 #
-#   scripts/test-install.sh IMAGE ARCHIVE
+#   scripts/test-install.sh IMAGE ARCHIVE     dans un conteneur jetable
 #   ex. scripts/test-install.sh alpine:3.20 dist/mcp-shell-0.2.0-x86_64-linux.tar.gz
 #
-# Dans le conteneur : simulation, première installation (profil linux, détecté), certificat
+#   scripts/test-install.sh --local ARCHIVE   SUR CETTE MACHINE, en root (sudo)
+#   Installe, démarre puis purge réellement mcp-shell, et y pose de faux pct, qm,
+#   pveversion et certbot : à réserver à une machine jetable (CI). C'est le seul mode qui
+#   teste le service sous un vrai systemd, cloisonnement du profil full compris.
+#
+# Déroulé : simulation, première installation (profil linux, détecté), certificat
 # Let's Encrypt (faux certbot) et son renouvellement, passage au profil proxmox, serveur
 # démarré et appels MCP réels (dont une commande via sudo et les regex sudoers), mise à jour
 # idempotente, sudoers modifié non écrasé, passage au profil full (accès complet) puis
 # retour au profil linux, désinstallation, purge, détection d'un hôte Proxmox.
 set -eu
 
-if [ "${1:-}" != --inside ]; then
+if [ "${1:-}" = --local ]; then
+    ARCHIVE=${2:?archive de release attendue}
+    SELF=$(cd "$(dirname "$0")" && pwd)/$(basename "$0")
+    sudo cp "$ARCHIVE" /tmp/mcp-shell.tar.gz
+    exec sudo sh "$SELF" --inside
+elif [ "${1:-}" != --inside ]; then
     IMAGE=${1:?image Docker attendue (debian:12, alpine:3.20…)}
     ARCHIVE=${2:?archive de release attendue}
     ARCHIVE=$(cd "$(dirname "$ARCHIVE")" && pwd)/$(basename "$ARCHIVE")
@@ -24,7 +34,7 @@ if [ "${1:-}" != --inside ]; then
         "$IMAGE" sh /tmp/test-install.sh --inside
 fi
 
-# ------------------------------------------------------------------ dans le conteneur ------
+# ------------------------------------------------------------- sur la machine de test ------
 
 fail() { printf '\nÉCHEC : %s\n' "$*" >&2; exit 1; }
 pass() { printf '  ✓ %s\n' "$*"; }
@@ -39,12 +49,22 @@ install() {
 }
 
 # sudo et bash ne sont PAS installés ici : c'est à install.sh de le faire, selon le profil.
+# REAL=1 : le service est démarré par un vrai systemd, avec le cloisonnement de son unité.
 title "Dépendances"
+REAL=0
 if command -v apk >/dev/null 2>&1; then
     apk add -q curl openssl openrc logrotate >/dev/null || fail "apk add"
     INIT_OPT=          # détection automatique : OpenRC
     EXPECT_SERVICE=/etc/init.d/mcp-shell
     ALPINE=1
+elif [ -d /run/systemd/system ]; then
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update -qq >/dev/null || fail "apt-get update"
+    apt-get install -y -qq curl openssl logrotate procps >/dev/null || fail "apt-get install"
+    INIT_OPT=          # détection automatique : systemd
+    EXPECT_SERVICE=/etc/systemd/system/mcp-shell.service
+    ALPINE=0
+    REAL=1
 else
     export DEBIAN_FRONTEND=noninteractive
     apt-get update -qq >/dev/null || fail "apt-get update"
@@ -54,7 +74,28 @@ else
     ALPINE=0
 fi
 grep -E '^(PRETTY_NAME)=' /etc/os-release
-command -v sudo >/dev/null 2>&1 && fail "sudo déjà présent : le test ne prouverait rien"
+# Sur une machine réelle, sudo est en général déjà là : son installation par install.sh
+# n'est vérifiée que dans les conteneurs.
+HAD_SUDO=0
+if command -v sudo >/dev/null 2>&1; then
+    [ $REAL = 1 ] || fail "sudo déjà présent : le test ne prouverait rien"
+    HAD_SUDO=1
+fi
+[ ! -e /etc/mcp-shell ] || fail "/etc/mcp-shell existe déjà : cette machine n'est pas vierge"
+id mcp-shell >/dev/null 2>&1 && fail "le compte mcp-shell existe déjà : cette machine n'est pas vierge"
+FAKES="/usr/sbin/pct /usr/sbin/qm /usr/bin/pveversion /usr/local/bin/certbot"
+for f in $FAKES /etc/letsencrypt; do
+    [ ! -e "$f" ] || fail "$f existe déjà : le test y poserait un faux, cette machine n'est pas vierge"
+done
+# Ce que le test a posé hors de mcp-shell est retiré, quoi qu'il arrive.
+cleanup() {
+    set +e
+    # shellcheck disable=SC2086 # liste de fichiers
+    rm -rf $FAKES /etc/letsencrypt /tmp/a /tmp/certbot.args
+    mountpoint -q /mnt/mcp-shell-test && umount /mnt/mcp-shell-test
+    rmdir /mnt/mcp-shell-test 2>/dev/null
+}
+trap cleanup EXIT
 
 HOST=mcp-ci.exemple.org
 C=/etc/mcp-shell/config.toml
@@ -63,7 +104,7 @@ DROPIN=/etc/systemd/system/mcp-shell.service.d/10-profil.conf
 LIVE=/etc/letsencrypt/live/$HOST
 HOOK=/etc/letsencrypt/renewal-hooks/deploy/mcp-shell
 
-mkdir -p /tmp/a && tar xzf /tmp/mcp-shell.tar.gz -C /tmp/a
+rm -rf /tmp/a && mkdir -p /tmp/a && tar xzf /tmp/mcp-shell.tar.gz -C /tmp/a
 cd /tmp/a/mcp-shell-*
 [ -x install.sh ] || fail "install.sh absent de l'archive"
 
@@ -74,7 +115,7 @@ title "Simulation"
 [ ! -e /usr/local/bin/mcp-shell ] || fail "la simulation a installé le binaire"
 [ ! -e /etc/letsencrypt ] || fail "la simulation a créé /etc/letsencrypt"
 id mcp-shell >/dev/null 2>&1 && fail "la simulation a créé l'utilisateur"
-command -v sudo >/dev/null 2>&1 && fail "la simulation a installé sudo"
+[ $HAD_SUDO = 1 ] || { command -v sudo >/dev/null 2>&1 && fail "la simulation a installé sudo"; }
 command -v certbot >/dev/null 2>&1 && fail "la simulation a installé certbot"
 grep -q 'rien ne sera modifié' /tmp/dry.log || fail "message de simulation absent"
 grep -q 'profil : full' /tmp/dry.log || { cat /tmp/dry.log; fail "profil absent de la simulation"; }
@@ -114,6 +155,11 @@ pass "jeton affiché"
 [ -f "$EXPECT_SERVICE" ] || fail "service absent : $EXPECT_SERVICE"
 [ -f /etc/logrotate.d/mcp-shell ] || fail "logrotate absent"
 logrotate -d /etc/logrotate.d/mcp-shell >/dev/null 2>&1 || fail "logrotate refuse la configuration"
+if [ $REAL = 1 ]; then
+    systemd-analyze verify "$EXPECT_SERVICE" || fail "systemd refuse l'unité"
+    [ "$(systemctl is-enabled mcp-shell)" = enabled ] || fail "service non activé au démarrage"
+    systemctl is-active --quiet mcp-shell && fail "le service a été démarré sans --start"
+fi
 pass "fichiers et droits"
 
 HASH=$(printf '%s' "$TOKEN" | sha256sum | cut -d' ' -f1)
@@ -134,7 +180,7 @@ pass "configuration générée et valide"
 
 [ "$(sed -n 1p $C)" = "# profil mcp-shell : linux" ] || fail "profil : $(sed -n 1p $C)"
 [ ! -e $S ] || fail "profil linux : sudoers installé"
-command -v sudo >/dev/null 2>&1 && fail "profil linux : sudo installé sans raison"
+[ $HAD_SUDO = 1 ] || { command -v sudo >/dev/null 2>&1 && fail "profil linux : sudo installé sans raison"; }
 [ -x /bin/bash ] || fail "bash (shell des commandes) non installé"
 check() { /usr/local/bin/mcp-shell check -c $C --command "$1" >/dev/null 2>&1; }
 check 'uptime' || fail "profil linux : uptime refusée"
@@ -206,7 +252,7 @@ done
 install /tmp/proxmox.log --profile proxmox
 [ "$(sed -n 1p $C)" = "# profil mcp-shell : proxmox" ] || fail "profil : $(sed -n 1p $C)"
 has_settings
-grep -q 'sudo installé' /tmp/proxmox.log || fail "sudo non installé par install.sh"
+[ $HAD_SUDO = 1 ] || grep -q 'sudo installé' /tmp/proxmox.log || fail "sudo non installé par install.sh"
 sudo -V | head -n 1
 [ "$(perm $S)" = "440 root:root" ] || fail "sudoers : $(perm $S)"
 cmp -s packaging/sudoers.mcp-shell $S || fail "sudoers du profil proxmox"
@@ -221,13 +267,22 @@ CURL="curl -sS --cacert /etc/mcp-shell/fullchain.pem --resolve $HOST:8443:127.0.
 H_JSON='Content-Type: application/json'
 H_ACC='Accept: application/json, text/event-stream'
 AUTH="Authorization: Bearer $TOKEN"
+server_log() {
+    if [ $REAL = 1 ]; then journalctl -u mcp-shell -n 30 --no-pager; else cat /tmp/serve.log; fi
+}
 start_server() { # démarre le serveur sous l'utilisateur du service et ouvre une session MCP
-    su -s /bin/sh mcp-shell -c '/usr/local/bin/mcp-shell serve -c /etc/mcp-shell/config.toml' \
-        > /tmp/serve.log 2>&1 &
-    SERVER_PID=$!
+    if [ $REAL = 1 ]; then
+        systemctl start mcp-shell || { server_log; fail "systemctl start mcp-shell"; }
+        [ "$(ps -o user= -p "$(systemctl show -p MainPID --value mcp-shell)")" = mcp-shell ] \
+            || fail "le service ne tourne pas sous le compte mcp-shell"
+    else
+        su -s /bin/sh mcp-shell -c '/usr/local/bin/mcp-shell serve -c /etc/mcp-shell/config.toml' \
+            > /tmp/serve.log 2>&1 &
+        SERVER_PID=$!
+    fi
     i=0
     until $CURL $URL/health >/dev/null 2>&1; do
-        i=$((i + 1)); [ $i -lt 50 ] || { cat /tmp/serve.log; fail "le serveur ne répond pas"; }
+        i=$((i + 1)); [ $i -lt 50 ] || { server_log; fail "le serveur ne répond pas"; }
         sleep 0.2
     done
     SID=$($CURL -D - -o /dev/null -H "$AUTH" -H "$H_JSON" -H "$H_ACC" $URL/mcp \
@@ -238,9 +293,13 @@ start_server() { # démarre le serveur sous l'utilisateur du service et ouvre un
         -d '{"jsonrpc":"2.0","method":"notifications/initialized"}'
 }
 stop_server() { # su peut laisser le serveur derrière lui : on vise aussi le serveur
-    kill $SERVER_PID 2>/dev/null || true
-    pkill -f '/usr/local/bin/mcp-shell serve' 2>/dev/null || true
-    wait $SERVER_PID 2>/dev/null || true
+    if [ $REAL = 1 ]; then
+        systemctl stop mcp-shell
+    else
+        kill $SERVER_PID 2>/dev/null || true
+        pkill -f '/usr/local/bin/mcp-shell serve' 2>/dev/null || true
+        wait $SERVER_PID 2>/dev/null || true
+    fi
     i=0
     while $CURL $URL/health >/dev/null 2>&1; do
         i=$((i + 1)); [ $i -lt 50 ] || fail "le serveur ne s'arrête pas"
@@ -335,8 +394,23 @@ start_server
 call 'sudo -n id -un | tr a-z A-Z' | grep -q 'ROOT' || { call 'sudo -n id -un'; fail "profil full : sudo"; }
 call 'echo ok > /var/lib/mcp-shell/t' >/dev/null
 [ "$(cat /var/lib/mcp-shell/t 2>/dev/null)" = ok ] || fail "profil full : redirection"
-stop_server
 pass "toute commande, root compris ; ancien sudoers sauvegardé"
+if [ $REAL = 1 ]; then
+    # En accès complet, les commandes agissent sur la machine, pas sur une vue cloisonnée
+    # du service : même espace de montage que l'hôte, et un montage fait par une commande
+    # (ce que font pct create, zfs create, mount…) est visible de l'hôte.
+    HOST_NS=$(readlink /proc/1/ns/mnt)
+    call 'readlink /proc/self/ns/mnt' | grep -qF "$HOST_NS" \
+        || { call 'readlink /proc/self/ns/mnt'; fail "profil full : espace de montage différent de celui de l'hôte ($HOST_NS)"; }
+    mkdir -p /mnt/mcp-shell-test
+    call 'sudo -n mount -t tmpfs none /mnt/mcp-shell-test' | grep -q '"exit_code":0' \
+        || { call 'sudo -n mount -t tmpfs none /mnt/mcp-shell-test'; fail "profil full : mount"; }
+    mountpoint -q /mnt/mcp-shell-test || fail "profil full : un montage fait par une commande est invisible de l'hôte"
+    umount /mnt/mcp-shell-test
+    call 'ls /tmp/a' | grep -q 'mcp-shell-' || fail "profil full : /tmp du service différent de celui de l'hôte"
+    pass "profil full sous systemd : espace de montage et /tmp de l'hôte"
+fi
+stop_server
 
 title "Changement de profil : full -> linux"
 install /tmp/linux.log --profile linux
