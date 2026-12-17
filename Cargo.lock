@@ -774,7 +774,7 @@ dependencies = [
  "ipnet",
  "jiff",
  "libc",
- "regex",
+ "mcp-shell-policy",
  "rmcp",
  "rustls",
  "schemars",
@@ -786,6 +786,13 @@ dependencies = [
  "toml",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "mcp-shell-policy"
+version = "0.1.0"
+dependencies = [
+ "regex",
 ]
 
 [[package]]

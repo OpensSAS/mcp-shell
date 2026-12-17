@@ -2,7 +2,6 @@ mod audit;
 mod auth;
 mod config;
 mod exec;
-mod policy;
 mod tools;
 
 use anyhow::{Context, Result};
@@ -16,6 +15,7 @@ use hyper_util::{
     rt::{TokioExecutor, TokioTimer},
     server::conn::auto::Builder,
 };
+use mcp_shell_policy::Policy;
 use rmcp::transport::streamable_http_server::{
     session::local::LocalSessionManager, StreamableHttpServerConfig, StreamableHttpService,
 };
@@ -74,7 +74,7 @@ async fn main() -> Result<()> {
         }
         Cmd::Check { config, command } => {
             let cfg = config::Config::load(&config)?;
-            let policy = policy::Policy::new(&cfg.exec)?;
+            let policy = Policy::new(&cfg.exec.rules())?;
             println!("Configuration valide : {}", config.display());
             if let Some(c) = command {
                 match policy.check(&c) {
@@ -99,7 +99,7 @@ async fn serve(config_path: PathBuf) -> Result<()> {
     unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) };
 
     let cfg = config::Config::load(&config_path)?;
-    let policy = policy::Policy::new(&cfg.exec)?;
+    let policy = Policy::new(&cfg.exec.rules())?;
     let auth_state = Arc::new(auth::AuthState::new(&cfg.tokens, cfg.allowed_ips.clone())?);
 
     if cfg.exec.allow_all {

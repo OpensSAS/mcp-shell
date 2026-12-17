@@ -8,7 +8,11 @@ repository = "https://github.com/openssas/mcp-shell"
 readme = "README.md"
 license = "MIT"
 
+[workspace]
+members = ["crates/mcp-shell-policy"]
+
 [dependencies]
+mcp-shell-policy = { path = "crates/mcp-shell-policy" }
 rmcp = { version = "3.11", default-features = false, features = ["server", "macros", "transport-streamable-http-server"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "http2", "tokio", "json"] }
 axum-server = { version = "0.9", default-features = false, features = ["tls-rustls-ring"] }
@@ -18,7 +22,6 @@ tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "1.2"
-regex = "1"
 sha2 = "0.11"
 hex = "0.4"
 subtle = "2"

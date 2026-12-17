@@ -5,9 +5,9 @@ use crate::{
     auth::Client,
     config::ExecConfig,
     exec,
-    policy::Policy,
 };
 use axum::http::request::Parts;
+use mcp_shell_policy::Policy;
 use rmcp::{
     handler::server::{
         router::tool::ToolRouter,
