@@ -5,6 +5,47 @@ Chaque version publiée correspond à un tag `vX.Y.Z` et à une Release GitHub c
 
 ## [Non publié]
 
+## [0.2.0] - 2026-12-17
+
+L'installateur couvre maintenant tout le déploiement, sur un hôte Proxmox comme sur un
+serveur Debian ou Alpine quelconque : profil d'accès, certificat, démarrage. Le binaire
+`mcp-shell` lui-même ne change pas.
+
+### À reporter sur vos serveurs
+Rien d'obligatoire : une mise à jour (`./install.sh`) ne modifie ni la configuration ni le
+sudoers, et une installation existante est traitée comme le profil `proxmox`.
+- **Vous aviez ouvert l'accès à la main** (`allow_all = true`, sudoers élargi) : lancez
+  `./install.sh --profile full`. La section `[exec]` et le sudoers sont remplacés par ceux
+  du profil (jetons, TLS et réseau inchangés), les anciens fichiers sont gardés dans
+  `/etc/mcp-shell/*.avant-<date>`, et les prochaines mises à jour reconnaîtront le profil.
+- **Certificat géré à la main** : `./install.sh --host NOM --letsencrypt EMAIL` reprend un
+  certificat certbot existant pour ce nom et installe la recopie automatique.
+
+### Ajouté
+- **Profils** (`install.sh --profile`) : `linux` (lecture seule d'un serveur Linux, aucune
+  commande root, pas de sudoers), `proxmox` (le profil historique) et `full` (accès
+  complet : `allow_all`, `sudo` sans restriction, complément systemd). Sans l'option :
+  `proxmox` sur un hôte Proxmox, `linux` ailleurs ; `full` n'est jamais pris par défaut.
+  Fichiers livrés : `packaging/exec.linux.toml`, `exec.full.toml`, `sudoers.full`,
+  `mcp-shell.full.conf`.
+- **Changement de profil** sur une installation existante (`./install.sh --profile …`) :
+  seuls la section `[exec]` et le sudoers sont remplacés, après validation et avec
+  sauvegarde ; le service est redémarré. Sert aussi à retirer un accès complet.
+- **Certificat Let's Encrypt automatique** (`--host NOM --letsencrypt EMAIL`) : installation
+  de `certbot`, obtention, copie dans `/etc/mcp-shell`, recopie après chaque renouvellement
+  (`/etc/letsencrypt/renewal-hooks/deploy/mcp-shell`), renouvellement quotidien sur Alpine.
+- **`--start`** : démarre le service à la fin de l'installation si plus rien ne l'empêche
+  (certificat présent et lisible, aucune adresse d'exemple dans la configuration).
+- L'installateur installe lui-même les paquets manquants : `bash` (shell des commandes),
+  `sudo` (profils `proxmox` et `full`), `certbot` (`--letsencrypt`).
+
+### Modifié
+- Hors hôte Proxmox, le profil par défaut d'une **nouvelle** installation est `linux` et
+  non plus la configuration Proxmox (ses commandes `pct`, `qm`… n'y existaient pas).
+- La première ligne de la configuration générée note le profil (`# profil mcp-shell : …`).
+- `--uninstall` retire aussi le complément systemd et les scripts de renouvellement du
+  certificat ; les paquets installés et le certificat restent en place.
+
 ## [0.1.4] - 2026-12-16
 
 Version de sécurité, issue d'un audit du projet. **Mise à jour recommandée pour tous**,

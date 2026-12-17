@@ -89,29 +89,46 @@ tar xzf mcp-shell-$V-x86_64-linux.tar.gz && cd mcp-shell-$V
 
 ### Installation par script (recommandé)
 
-Depuis l'archive extraite, en root. Prérequis : `sudo` ≥ 1.9.10 et `bash` (Alpine : `apk add bash sudo`).
+Depuis l'archive extraite, en root. Le script installe lui-même ce qui manque (`bash`, et selon les options `sudo` et `certbot`).
 
 ```bash
 ./install.sh --dry-run                       # voir ce qui serait fait
-./install.sh --host mcp-pve.exemple.fr --allow-ip 203.0.113.10/32
+# Serveur prêt à l'emploi en une commande : profil, certificat, démarrage
+./install.sh --profile linux --host mcp.exemple.fr --allow-ip 203.0.113.10/32 \
+    --letsencrypt admin@exemple.fr --start
 ```
+
+**Profils** (`--profile`) : ce que l'agent pourra faire sur la machine.
+
+| Profil | Commandes acceptées | Root | Pour |
+|---|---|---|---|
+| `linux` | lecture seule : état du système, services, journaux | aucune commande root, pas de sudoers | un serveur Debian ou Alpine quelconque |
+| `proxmox` | lecture seule, plus `pct`, `qm`, `pvesm`, `zpool`, `zfs`, `smartctl` | ces outils seulement, un par un dans sudoers | un hôte Proxmox |
+| `full` | **toutes** (`allow_all = true`) | **toutes** (`sudo` sans restriction) | un agent de confiance qui administre la machine |
+
+Sans `--profile`, le script choisit `proxmox` sur un hôte Proxmox et `linux` ailleurs. Le profil `full` ne se prend jamais par défaut : avec lui, **le jeton vaut un accès root** (voir « Modèle de sécurité et limites »). Les profils `linux` et `proxmox` sont un point de départ : ajustez ensuite `[exec].allow` (§5).
+
+**Changer de profil** sur un serveur déjà installé : `./install.sh --profile full` (ou `linux`, `proxmox`). La section `[exec]` de la configuration et le sudoers sont remplacés par ceux du profil ; les jetons, le TLS et les réglages réseau ne changent pas ; les anciens fichiers sont gardés dans `/etc/mcp-shell/config.toml.avant-<date>` et `sudoers.avant-<date>` ; le service est redémarré. C'est aussi la façon de retirer un accès complet.
 
 | Option | Rôle |
 |---|---|
+| `--profile linux\|proxmox\|full` | profil (ci-dessus) |
 | `--host NOM` | nom DNS utilisé par le client (`allowed_hosts`) |
 | `--allow-ip CIDR` | réseau autorisé (répétable) |
+| `--letsencrypt EMAIL` | certificat Let's Encrypt pour `--host`, renouvelé et recopié automatiquement (§3) |
+| `--pve-cert` | Proxmox : copie quotidienne du certificat ACME de pveproxy (§3) |
+| `--start` | démarre le service à la fin, si plus rien ne l'empêche (certificat présent, pas d'adresse d'exemple) |
 | `--client NOM` | nom du client du premier jeton (défaut `paperclip`) |
 | `--server-name NOM` | nom annoncé à l'agent (défaut : nom de la machine) |
-| `--pve-cert` | Proxmox : copie quotidienne du certificat ACME de pveproxy (§3) |
 | `--init systemd\|openrc\|none` | forcer le gestionnaire de services (détecté sinon) |
 | `--dry-run` | simulation, rien n'est modifié |
 | `--uninstall [--purge]` | désinstaller (`--purge` : aussi configuration, journaux, utilisateur) |
 
-**Première installation** : le script crée l'utilisateur `mcp-shell`, les répertoires et leurs droits, installe le binaire, génère la configuration **avec un jeton neuf** (affiché une seule fois, avec la commande `claude mcp add` à lancer côté client), installe sudoers après validation par `visudo -cf`, le service (systemd ou OpenRC) et la rotation des journaux. Il **ne démarre pas** le service : il affiche ce qui reste à faire (certificat TLS, relecture de la liste blanche, démarrage).
+**Première installation** : le script crée l'utilisateur `mcp-shell`, les répertoires et leurs droits, installe le binaire, génère la configuration du profil **avec un jeton neuf** (affiché une seule fois, avec la commande `claude mcp add` à lancer côté client), installe le sudoers du profil après validation par `visudo -cf`, le service (systemd ou OpenRC) et la rotation des journaux. Sans `--start`, il **ne démarre pas** le service : il affiche ce qui reste à faire.
 
-**Mise à jour** : relancer `./install.sh` depuis la nouvelle archive. La nouvelle version vérifie d'abord la configuration existante (sinon arrêt, rien n'est modifié), remplace binaire et service, redémarre le service s'il tournait. La configuration et le sudoers existants ne sont **jamais** modifiés ; si le sudoers livré diffère, la différence est affichée.
+**Mise à jour** : relancer `./install.sh` depuis la nouvelle archive. La nouvelle version vérifie d'abord la configuration existante (sinon arrêt, rien n'est modifié), remplace binaire et service, redémarre le service s'il tournait. Hors changement de profil demandé par `--profile`, la configuration et le sudoers existants ne sont **jamais** modifiés ; si le sudoers livré diffère, la différence est affichée. Une installation antérieure aux profils est considérée comme `proxmox`.
 
-Le script est testé à chaque modification dans des conteneurs Debian 12 et Alpine 3.20 (installation, appels MCP réels via sudo, mise à jour, désinstallation).
+Le script est testé à chaque modification dans des conteneurs Debian 12 et Alpine 3.20 (installation, certificat, changements de profil, appels MCP réels via sudo, mise à jour, désinstallation).
 
 ### Installation manuelle
 
@@ -169,6 +186,8 @@ Le binaire est lié statiquement (musl) : il tourne tel quel sur Alpine comme su
 Le client (Claude Code dans Paperclip) doit faire confiance au certificat : utilisez un certificat Let's Encrypt pour le nom déclaré dans `allowed_hosts`.
 
 Le service relit le certificat dès que le fichier change (vérification toutes les `reload_interval_secs`), sans redémarrage.
+
+**Let's Encrypt, automatique** : `./install.sh --host mcp.exemple.fr --letsencrypt admin@exemple.fr` (à la première installation ou plus tard). Le script installe `certbot` si besoin, obtient le certificat, le copie dans `/etc/mcp-shell` (lisible par le service seulement) et installe `/etc/letsencrypt/renewal-hooks/deploy/mcp-shell`, qui le recopie après chaque renouvellement ; sur Alpine, il ajoute aussi le renouvellement quotidien (`/etc/periodic/daily/mcp-shell-certbot`). Conditions : le nom pointe vers la machine, et le port 80 est libre et joignable depuis Internet, à l'installation comme aux renouvellements. Si un serveur web occupe déjà le port 80, obtenez le certificat avec lui (`certbot --nginx -d mcp.exemple.fr`, ou `--webroot`), puis relancez la même commande : un certificat certbot existant pour ce nom est réutilisé tel quel.
 
 **Réutiliser le certificat ACME de Proxmox** (Datacenter → ACME) : copiez-le après chaque renouvellement plutôt que d'ouvrir `/etc/pve` à l'utilisateur `mcp-shell`.
 
@@ -237,6 +256,18 @@ avec les entrées sudoers correspondantes, par exemple :
 ```
 
 Côté Paperclip, exigez une approbation avant les tâches qui les utilisent.
+
+### Accès complet (profil `full`)
+
+Pour un agent qui doit administrer la machine, pas seulement l'observer : `./install.sh --profile full` (première installation ou serveur existant, §2). Le profil installe :
+
+- `packaging/exec.full.toml` : `allow_all = true` (plus de liste blanche), redirections autorisées, timeout maximal d'une heure ;
+- `packaging/sudoers.full` : `mcp-shell ALL=(root) NOPASSWD: ALL`, l'agent préfixe par `sudo -n` ce qui demande root ;
+- sous systemd, `packaging/mcp-shell.full.conf` : les commandes voient le vrai `/tmp` et peuvent écrire dans `/home` et `/root`.
+
+Le jeton vaut alors un accès root. Ce qui protège encore la machine : le secret du jeton, `allowed_ips`, le pare-feu et TLS ; limitez `allowed_ips` à l'adresse du client. Réservez ce profil à un agent qui ne lit pas de contenu extérieur non maîtrisé (« Modèle de sécurité et limites »), et envoyez le journal du service hors de la machine : un agent root peut effacer `audit.jsonl`. La liste `deny` reste disponible comme garde-fou contre les erreurs (`deny = ['\bmkfs', '\bshutdown\b']`), pas comme barrière.
+
+Revenir à un accès restreint : `./install.sh --profile linux` (ou `proxmox`) retire le sudoers et remet la liste blanche.
 
 ## 6. Démarrage et branchement Paperclip
 
@@ -345,7 +376,7 @@ scripts/test-install.sh debian:12   dist/mcp-shell-*-x86_64-linux.tar.gz
 scripts/test-install.sh alpine:3.20 dist/mcp-shell-*-x86_64-linux.tar.gz
 ```
 
-Docker requis. Dans un conteneur jetable : simulation, installation, serveur démarré avec un certificat auto-signé, appels MCP réels (dont une commande via `sudo` contre de faux `pct`/`qm`), relance sans écrasement, désinstallation, purge.
+Docker requis. Dans un conteneur jetable : simulation, installation (profil détecté), certificat Let's Encrypt et renouvellement (faux `certbot`), changements de profil (`linux` → `proxmox` → `full` → `linux`), serveur démarré et appels MCP réels (dont une commande via `sudo` contre de faux `pct`/`qm`), relance sans écrasement, désinstallation, purge.
 
 ### Binaire de release en local
 
