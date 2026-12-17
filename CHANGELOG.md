@@ -5,6 +5,11 @@ Chaque version publiée correspond à un tag `vX.Y.Z` et à une Release GitHub c
 
 ## [Non publié]
 
+### Modifié
+- Le moteur de filtrage des commandes devient une bibliothèque du dépôt
+  (`crates/mcp-shell-policy`), pour être partagé avec `mcp-ssh-gateway`. Aucun changement de
+  comportement : mêmes règles, mêmes tests de contournement. Rien à reporter sur vos serveurs.
+
 ## [0.2.0] - 2026-12-17
 
 L'installateur couvre maintenant tout le déploiement, sur un hôte Proxmox comme sur un

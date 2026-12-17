@@ -1,5 +1,8 @@
 //! Politique d'exécution : liste blanche, liste noire, opérateurs shell.
 //!
+//! Bibliothèque partagée par `mcp-shell` (exécution locale) et `mcp-ssh-gateway`
+//! (exécution par SSH) : un seul moteur, une seule suite de tests de contournement.
+//!
 //! Règles, dans l'ordre :
 //! 1. la liste noire (`deny`) est testée sur la commande entière : un motif trouvé = refus ;
 //! 2. hors `allow_all`, les caractères que la regex et le shell ne lisent pas de la même
@@ -21,9 +24,41 @@
 //! (affectation puis expansion « invite ») ou `${HOME:x}` (indice évalué comme une
 //! expression arithmétique, dont les indices de tableau sont eux-mêmes expansés).
 
-use crate::config::ExecConfig;
-use anyhow::{Context, Result};
 use regex::Regex;
+
+/// Règles d'un profil de commandes, telles qu'écrites dans la configuration.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Rules {
+    /// Désactive la liste blanche : seule la liste noire s'applique.
+    pub allow_all: bool,
+    /// Autorise les redirections `>` et `<`.
+    pub allow_redirections: bool,
+    /// Regex des commandes autorisées (correspondance complète de chaque segment).
+    pub allow: Vec<String>,
+    /// Regex des motifs toujours refusés (recherche sur la commande entière).
+    pub deny: Vec<String>,
+}
+
+/// Regex de configuration invalide.
+#[derive(Debug)]
+pub struct InvalidPattern {
+    /// `allow` ou `deny`.
+    pub list: &'static str,
+    pub pattern: String,
+    pub source: regex::Error,
+}
+
+impl std::fmt::Display for InvalidPattern {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "regex {} invalide : {}", self.list, self.pattern)
+    }
+}
+
+impl std::error::Error for InvalidPattern {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
 
 pub struct Policy {
     allow_all: bool,
@@ -35,28 +70,47 @@ pub struct Policy {
 }
 
 impl Policy {
-    pub fn new(cfg: &ExecConfig) -> Result<Self> {
-        let allow = cfg
+    pub fn new(rules: &Rules) -> Result<Self, InvalidPattern> {
+        let compile = |list: &'static str, pattern: &str, anchored: bool| {
+            let re = if anchored {
+                Regex::new(&format!("^(?:{pattern})$"))
+            } else {
+                Regex::new(pattern)
+            };
+            re.map_err(|source| InvalidPattern {
+                list,
+                pattern: pattern.to_string(),
+                source,
+            })
+        };
+        let allow = rules
             .allow
             .iter()
-            .map(|p| {
-                Regex::new(&format!("^(?:{p})$"))
-                    .with_context(|| format!("regex allow invalide : {p}"))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let deny = cfg
+            .map(|p| compile("allow", p, true))
+            .collect::<Result<Vec<_>, _>>()?;
+        let deny = rules
             .deny
             .iter()
-            .map(|p| Regex::new(p).with_context(|| format!("regex deny invalide : {p}")))
-            .collect::<Result<Vec<_>>>()?;
+            .map(|p| compile("deny", p, false))
+            .collect::<Result<Vec<_>, _>>()?;
         Ok(Self {
-            allow_all: cfg.allow_all,
-            allow_redirections: cfg.allow_redirections,
+            allow_all: rules.allow_all,
+            allow_redirections: rules.allow_redirections,
             allow,
             deny,
-            allow_src: cfg.allow.clone(),
-            deny_src: cfg.deny.clone(),
+            allow_src: rules.allow.clone(),
+            deny_src: rules.deny.clone(),
         })
+    }
+
+    /// Vrai si la liste blanche est désactivée (`allow_all`).
+    pub fn allows_everything(&self) -> bool {
+        self.allow_all
+    }
+
+    /// Vrai si les redirections sont autorisées.
+    pub fn allows_redirections(&self) -> bool {
+        self.allow_redirections
     }
 
     /// Ok(()) si la commande est autorisée, sinon la raison du refus.
@@ -180,13 +234,13 @@ mod tests {
     use super::*;
 
     fn policy(allow: &[&str], deny: &[&str], redirections: bool) -> Policy {
-        let cfg = ExecConfig {
+        let rules = Rules {
             allow_redirections: redirections,
             allow: allow.iter().map(|s| s.to_string()).collect(),
             deny: deny.iter().map(|s| s.to_string()).collect(),
-            ..ExecConfig::for_tests()
+            ..Rules::default()
         };
-        Policy::new(&cfg).unwrap()
+        Policy::new(&rules).unwrap()
     }
 
     #[test]
@@ -300,12 +354,12 @@ mod tests {
 
     #[test]
     fn allow_all_only_applies_deny() {
-        let cfg = ExecConfig {
+        let rules = Rules {
             allow_all: true,
             deny: vec![r"\brm\b".into()],
-            ..ExecConfig::for_tests()
+            ..Rules::default()
         };
-        let p = Policy::new(&cfg).unwrap();
+        let p = Policy::new(&rules).unwrap();
         assert!(p
             .check("echo $HOME > /tmp/x & echo «\u{a0}fini\u{a0}»")
             .is_ok());
@@ -319,5 +373,17 @@ mod tests {
         assert!(p.check("hostname\nhostname").is_ok());
         assert!(p.check("hostname\nreboot").is_err());
         assert!(p.check("hostname\r\nreboot").is_err());
+    }
+
+    #[test]
+    fn invalid_pattern_is_reported() {
+        let rules = Rules {
+            allow: vec!["ls".into(), "(".into()],
+            ..Rules::default()
+        };
+        let err = Policy::new(&rules).err().expect("regex invalide acceptée");
+        assert_eq!(err.list, "allow");
+        assert_eq!(err.pattern, "(");
+        assert_eq!(err.to_string(), "regex allow invalide : (");
     }
 }

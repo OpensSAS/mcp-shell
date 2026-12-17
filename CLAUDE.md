@@ -18,10 +18,14 @@ Langue du projet : **français** (code commenté, messages, logs, docs, commits)
 | `main.rs` | CLI (`serve`, `gen-token`, `check`), routeur axum, TLS et rechargement du certificat, arrêt propre |
 | `config.rs` | Chargement TOML (`deny_unknown_fields`) et validation ; `ExecConfig::for_tests()` pour les tests |
 | `auth.rs` | Filtre IP à l'acceptation de la connexion (avant TLS), puis middleware : jeton Bearer (empreintes SHA-256, comparaison en temps constant) |
-| `policy.rs` | Liste noire, caractères ambigus, expansions `$`, redirections, `&`, découpage en segments, liste blanche |
 | `exec.rs` | Exécution : env vidé, capacités ambiantes retirées, groupe de processus, échéance unique (attente + lecture), sortie plafonnée |
 | `tools.rs` | Outils MCP (rmcp) ; ligne d'audit `started` AVANT l'exécution (sinon pas d'exécution), puis résultat |
 | `audit.rs` | Journal JSON lines (écriture vidée sur disque, fichier 0640) |
+
+`crates/mcp-shell-policy/` : le moteur de filtrage (liste noire, caractères ambigus, expansions
+`$`, redirections, `&`, découpage en segments, liste blanche), en bibliothèque du workspace.
+Il est **partagé avec `mcp-ssh-gateway`**, qui en dépend par Git : toute modification vaut pour
+les deux produits, et son API (`Rules`, `Policy::new`, `Policy::check`) ne change pas sans raison.
 
 `packaging/` : configuration d'exemple, unités systemd/OpenRC, sudoers, logrotate. Ils sont
 livrés dans l'archive de release : les garder cohérents avec le code.
@@ -40,19 +44,20 @@ installation, mise à jour, désinstallation ; POSIX sh, dash et busybox), `test
 
 ```bash
 cargo fmt --check
-cargo clippy --locked --all-targets -- -D warnings
-cargo test --locked
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --workspace
 shellcheck -s sh scripts/*.sh
 scripts/package.sh            # archive de release musl dans dist/ (musl-tools requis)
 scripts/test-install.sh alpine:3.20 dist/mcp-shell-*-x86_64-linux.tar.gz   # Docker requis
 ```
 
-Toujours `--locked` : `Cargo.lock` est versionné et fait foi. Version minimale de Rust :
+Toujours `--locked` et `--workspace` (sans lui, les tests du moteur de filtrage ne tournent
+pas) : `Cargo.lock` est versionné et fait foi. Version minimale de Rust :
 `rust-version` dans `Cargo.toml` (vérifiée par la CI).
 
 ## Règles
 
-- **Sécurité d'abord.** Toute modification de `policy.rs` ou `exec.rs` doit être accompagnée de
+- **Sécurité d'abord.** Toute modification de `crates/mcp-shell-policy` ou d'`exec.rs` doit être accompagnée de
   tests, y compris de tests de contournement (ce qui doit être refusé). Le découpage de
   `split_segments` doit rester *plus strict* que bash, jamais plus permissif.
 - Sous liste blanche, **aucune expansion du shell** ne doit passer : pas seulement `$(`, tout

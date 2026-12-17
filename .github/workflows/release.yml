@@ -76,7 +76,7 @@ jobs:
           rustc --version
       - run: sudo apt-get update && sudo apt-get install -y musl-tools
 
-      - run: cargo test --locked --target x86_64-unknown-linux-musl
+      - run: cargo test --locked --workspace --target x86_64-unknown-linux-musl
       - run: scripts/package.sh
 
       - name: Test d'installation (Debian 12, Alpine 3.20)

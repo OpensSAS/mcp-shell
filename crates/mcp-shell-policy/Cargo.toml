@@ -1,0 +1,11 @@
+[package]
+name = "mcp-shell-policy"
+version = "0.1.0"
+edition = "2021"
+description = "Moteur de filtrage des commandes shell de mcp-shell : liste blanche, liste noire, refus des expansions"
+rust-version = "1.89"
+repository = "https://github.com/openssas/mcp-shell"
+license = "MIT"
+
+[dependencies]
+regex = "1"

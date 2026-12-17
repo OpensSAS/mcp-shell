@@ -363,8 +363,8 @@ Toolchain Rust ≥ 1.89 (champ `rust-version` de `Cargo.toml`, vérifié par la 
 
 ```bash
 cargo fmt --check
-cargo clippy --locked --all-targets -- -D warnings
-cargo test --locked          # politique, exécution (timeout, arrière-plan…), jetons
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --workspace          # politique, exécution (timeout, arrière-plan…), jetons
 shellcheck -s sh scripts/*.sh
 ```
 

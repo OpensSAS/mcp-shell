@@ -81,6 +81,18 @@ pub struct ExecConfig {
     pub deny: Vec<String>,
 }
 
+impl ExecConfig {
+    /// Règles de filtrage de la section `[exec]`.
+    pub fn rules(&self) -> mcp_shell_policy::Rules {
+        mcp_shell_policy::Rules {
+            allow_all: self.allow_all,
+            allow_redirections: self.allow_redirections,
+            allow: self.allow.clone(),
+            deny: self.deny.clone(),
+        }
+    }
+}
+
 fn default_reload() -> u64 {
     3600
 }
