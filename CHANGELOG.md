@@ -5,7 +5,30 @@ Chaque version publiée correspond à un tag `vX.Y.Z` et à une Release GitHub c
 
 ## [Non publié]
 
+### À reporter sur vos serveurs
+- **Accès complet ouvert à la main** (`allow_all = true` et sudoers élargi, sans
+  `./install.sh --profile full`) : les commandes de l'agent s'exécutent dans l'espace de
+  montage privé du service. Un volume monté par une commande reste invisible de la machine ;
+  sur Proxmox, un conteneur créé par l'agent refuse alors de démarrer. Lancez
+  `./install.sh --profile full` : le complément systemd du profil lève ce cloisonnement.
+  Les installations faites avec `--profile full` ne sont pas concernées.
+
+### Corrigé
+- `install.sh --uninstall --purge` n'échoue plus quand un processus tourne encore sous le
+  compte `mcp-shell` (session laissée par `su`, par exemple) : il est arrêté avant la
+  suppression du compte.
+- `install.sh --profile proxmox` sur une machine dont le `sudo` est sudo-rs (le sudo par
+  défaut d'Ubuntu depuis la 25.10) : sudo-rs ne gère pas les regex `^…$` du sudoers de ce
+  profil. Le sudoers n'était déjà pas installé, mais le message conseillait à tort de
+  « mettre sudo à jour ». L'installateur nomme maintenant sudo-rs et indique comment revenir
+  au sudo d'origine (`update-alternatives --set sudo /usr/bin/sudo.ws` sur Ubuntu). Les
+  profils `linux` et `full` ne sont pas concernés.
+
 ### Modifié
+- `scripts/test-install.sh --local` : le scénario d'installation se déroule aussi sous un
+  vrai systemd (job `install-systemd` de la CI, et à la publication). Il vérifie l'unité,
+  et qu'en profil `full` les commandes partagent l'espace de montage et le `/tmp` de la
+  machine.
 - Le moteur de filtrage des commandes devient une bibliothèque du dépôt
   (`crates/mcp-shell-policy`), pour être partagé avec `mcp-ssh-gateway`. Aucun changement de
   comportement : mêmes règles, mêmes tests de contournement. Rien à reporter sur vos serveurs.

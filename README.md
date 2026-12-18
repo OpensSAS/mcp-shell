@@ -236,7 +236,7 @@ mcp-shell check -c /etc/mcp-shell/config.toml --command "sudo -n /usr/sbin/pct l
 - Un argument libre ne doit **pas pouvoir commencer par `-`** : ce serait une option. `grep [\w.-]+` accepte `grep -re.` (lecture de tous les fichiers du répertoire courant) ; `systemctl status [\w.@-]+` accepte `-Hroot@hôte` (connexion SSH sortante). Imposez le premier caractère : `[A-Za-z0-9_.][A-Za-z0-9_.-]*`.
 - Pas de chemin relatif dans un motif : le client choisit le répertoire de travail.
 - Les commandes root passent par `sudo -n /chemin/absolu` et doivent figurer **à l'identique** dans `/etc/sudoers.d/mcp-shell`. La liste blanche filtre ce que l'agent demande ; sudoers limite ce que le système accepte.
-- Dans sudoers, n'utilisez **pas** le joker `*` dans les arguments : il accepte aussi les espaces, donc des options en plus (`pct config [0-9]*` laisse passer `pct config 100 --current`). Utilisez une regex ancrée, équivalente à celle de `allow` : `/usr/sbin/pct ^config [0-9]+$` (sudo ≥ 1.9.10 : Debian 12 / Proxmox 8, Alpine 3.16+). Testez avec `sudo -l -U mcp-shell /usr/sbin/pct config 100`.
+- Dans sudoers, n'utilisez **pas** le joker `*` dans les arguments : il accepte aussi les espaces, donc des options en plus (`pct config [0-9]*` laisse passer `pct config 100 --current`). Utilisez une regex ancrée, équivalente à celle de `allow` : `/usr/sbin/pct ^config [0-9]+$` (sudo ≥ 1.9.10 : Debian 12 / Proxmox 8, Alpine 3.16+ ; sudo-rs, le sudo par défaut d'Ubuntu depuis la 25.10, ne gère pas ces regex : `install.sh` le signale et n'installe pas le sudoers du profil `proxmox`, revenez au sudo d'origine avec `update-alternatives --set sudo /usr/bin/sudo.ws`). Testez avec `sudo -l -U mcp-shell /usr/sbin/pct config 100`.
 - N'autorisez jamais un interpréteur ou un lanceur générique : `bash`, `sh`, `python`, `perl`, `eval`, `xargs`, `find -exec`, `pct exec`, `pct enter`, `qm guest exec`. Chacun contourne la liste blanche.
 - Gardez une liste noire de sécurité (`rm`, `dd`, `mkfs`, `reboot`, `curl`, `wget`…) même si la liste blanche ne les autorise pas : elle rattrape une regex trop large ajoutée plus tard. Ce n'est qu'un garde-fou contre les erreurs, pas une protection contre un agent qui cherche à la contourner.
 
@@ -263,7 +263,9 @@ Pour un agent qui doit administrer la machine, pas seulement l'observer : `./ins
 
 - `packaging/exec.full.toml` : `allow_all = true` (plus de liste blanche), redirections autorisées, timeout maximal d'une heure ;
 - `packaging/sudoers.full` : `mcp-shell ALL=(root) NOPASSWD: ALL`, l'agent préfixe par `sudo -n` ce qui demande root ;
-- sous systemd, `packaging/mcp-shell.full.conf` : les commandes voient le vrai `/tmp` et peuvent écrire dans `/home` et `/root`.
+- sous systemd, `packaging/mcp-shell.full.conf` : les commandes agissent sur la machine elle-même, pas sur une vue cloisonnée du service. Elles voient le vrai `/tmp`, peuvent écrire dans `/home` et `/root`, et partagent l'espace de montage de l'hôte : un volume monté par une commande (`pct create`, `zfs create`, `mount`…) est bien monté sur la machine.
+
+Un serveur dont l'accès a été ouvert à la main (`allow_all = true` et sudoers élargi, sans `--profile full`) n'a pas ce complément : ses commandes restent dans l'espace de montage privé du service. Symptôme typique sur Proxmox : un conteneur créé par l'agent refuse de démarrer, son disque n'étant pas monté côté hôte. Remède : `./install.sh --profile full`.
 
 Le jeton vaut alors un accès root. Ce qui protège encore la machine : le secret du jeton, `allowed_ips`, le pare-feu et TLS ; limitez `allowed_ips` à l'adresse du client. Réservez ce profil à un agent qui ne lit pas de contenu extérieur non maîtrisé (« Modèle de sécurité et limites »), et envoyez le journal du service hors de la machine : un agent root peut effacer `audit.jsonl`. La liste `deny` reste disponible comme garde-fou contre les erreurs (`deny = ['\bmkfs', '\bshutdown\b']`), pas comme barrière.
 
@@ -377,6 +379,8 @@ scripts/test-install.sh alpine:3.20 dist/mcp-shell-*-x86_64-linux.tar.gz
 ```
 
 Docker requis. Dans un conteneur jetable : simulation, installation (profil détecté), certificat Let's Encrypt et renouvellement (faux `certbot`), changements de profil (`linux` → `proxmox` → `full` → `linux`), serveur démarré et appels MCP réels (dont une commande via `sudo` contre de faux `pct`/`qm`), relance sans écrasement, désinstallation, purge.
+
+`scripts/test-install.sh --local dist/mcp-shell-*-x86_64-linux.tar.gz` déroule le même scénario **sur la machine elle-même**, en root, avec le service démarré par un vrai systemd : c'est le seul mode qui vérifie le cloisonnement de l'unité, et que le profil `full` agit bien dans l'espace de montage de l'hôte. Il installe puis purge réellement mcp-shell et pose de faux `pct`, `qm`, `pveversion` et `certbot` : à réserver à une machine jetable (c'est ce que fait la CI).
 
 ### Binaire de release en local
 
